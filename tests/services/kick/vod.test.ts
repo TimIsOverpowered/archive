@@ -1,10 +1,11 @@
 import { strict as assert } from 'node:assert';
-import { describe, it, mock } from 'node:test';
+import { beforeEach, describe, it, mock } from 'node:test';
 import { VodNotFoundError } from '../../../src/utils/domain-errors.ts';
 import { HttpError } from '../../../src/utils/http-error.ts';
 import type { KickVod } from '../../../src/services/kick/vod.ts';
 
-const NEW_UUID = '01a4f0c2e8b47c9d1f2a3b4c5d6e7f80';
+// Dashed UUID form, as it appears in kick.com/{channel}/videos/{uuid} URLs.
+const NEW_UUID = '01a4f0c2-e8b4-7c9d-1f2a-3b4c5d6e7f80';
 const MANIFEST_URL = 'https://web.kick.com/api/v1/stream/manifest.m3u8?init=eyJhbGciOiJIUzI1NiJ9.fake';
 const VARIANT_1080 = 'https://stream.kick.com/media/hls/1080p60/playlist.m3u8';
 const VARIANT_720 = 'https://stream.kick.com/media/hls/720p60/playlist.m3u8';
@@ -77,7 +78,16 @@ mock.module('../../../src/utils/http-client.js', {
   },
 });
 
-const { resolveKickSourceUrl } = await import('../../../src/services/kick/vod.ts');
+// Mutable v2-list response for getVod tests (read through the closure).
+let flareResult: { success: boolean; data: unknown } = { success: true, data: [] };
+
+mock.module('../../../src/utils/flaresolverr-client.js', {
+  namedExports: {
+    fetchUrl: async () => flareResult,
+  },
+});
+
+const { resolveKickSourceUrl, getVod } = await import('../../../src/services/kick/vod.ts');
 
 const WEB_LIST_URL_MATCH = /\/api\/v1\/channels\/\d+\/videos$/;
 const PLAYBACK_URL_MATCH = /\/api\/v1\/stream\/[^/]+\/playback$/;
@@ -213,5 +223,81 @@ describe('resolveKickSourceUrl', () => {
     const result = await resolveKickSourceUrl(makeVod());
 
     assert.equal(result, null);
+  });
+});
+
+describe('getVod', () => {
+  beforeEach(() => {
+    mockRequest.mock.resetCalls();
+    // Default: the numeric path must not touch the v1 API at all.
+    mockRequest.mock.mockImplementation(async (url: string) => {
+      throw new Error(`request() should not be called in this test: ${url}`);
+    });
+    flareResult = { success: true, data: [makeVod()] };
+  });
+
+  it('returns the VOD for a numeric platform id without calling the v1 API', async () => {
+    const vod = await getVod('testchannel', '141767429');
+
+    assert.equal(vod.id, 141767429);
+    assert.equal(mockRequest.mock.callCount(), 0);
+  });
+
+  it('throws VodNotFoundError for a numeric id that is not in the list', async () => {
+    flareResult = { success: true, data: [makeVod({ id: 999 })] };
+
+    await assert.rejects(getVod('testchannel', '141767429'), (err: unknown) => err instanceof VodNotFoundError);
+    assert.equal(mockRequest.mock.callCount(), 0);
+  });
+
+  it('bridges a UUID (kick.com URL form) to the numeric v2 entry via start_time', async () => {
+    // The v1 list maps NEW_UUID to 2026-12-03T20:00:20Z — the ISO form of
+    // makeVod()'s space-form start_time.
+    mockRequest.mock.mockImplementation(async (url: string) => {
+      if (WEB_LIST_URL_MATCH.test(url)) {
+        assert.ok(url.includes('/channels/99689/videos'), 'bridges via the channel_id from the v2 list');
+        return webVideoList(['2026-12-03T20:00:20Z']);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const vod = await getVod('testchannel', NEW_UUID);
+
+    assert.equal(vod.id, 141767429);
+    assert.equal(mockRequest.mock.callCount(), 1);
+  });
+
+  it('throws VodNotFoundError when the UUID is not in the WebVideo list', async () => {
+    mockRequest.mock.mockImplementation(async () => webVideoList(['2026-12-01T00:00:00Z']));
+
+    await assert.rejects(getVod('testchannel', NEW_UUID), (err: unknown) => err instanceof VodNotFoundError);
+  });
+
+  it('throws VodNotFoundError when the UUID bridges to no v2 entry (start_time mismatch)', async () => {
+    mockRequest.mock.mockImplementation(async () => ({
+      data: [{ id: NEW_UUID, start_time: '2020-01-01T00:00:00Z' }],
+    }));
+
+    await assert.rejects(getVod('testchannel', NEW_UUID), (err: unknown) => err instanceof VodNotFoundError);
+  });
+
+  it('throws VodNotFoundError for a non-numeric, non-UUID id without calling the v1 API', async () => {
+    await assert.rejects(getVod('testchannel', 'not-a-valid-id'), (err: unknown) => err instanceof VodNotFoundError);
+    assert.equal(mockRequest.mock.callCount(), 0);
+  });
+
+  it('throws VodNotFoundError for a UUID when the v2 list is empty (no channel_id to bridge with)', async () => {
+    flareResult = { success: true, data: [] };
+
+    await assert.rejects(getVod('testchannel', NEW_UUID), (err: unknown) => err instanceof VodNotFoundError);
+    assert.equal(mockRequest.mock.callCount(), 0);
+  });
+
+  it('propagates transient v1 list failures instead of masking them as not-found', async () => {
+    mockRequest.mock.mockImplementation(async () => {
+      throw new HttpError(500, 'HTTP 500: Internal Server Error');
+    });
+
+    await assert.rejects(getVod('testchannel', NEW_UUID), (err: unknown) => err instanceof HttpError);
   });
 });

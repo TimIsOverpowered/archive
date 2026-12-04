@@ -87,6 +87,9 @@ function normalizeKickStartTime(value: string | null | undefined): string {
   return value.replace(' ', 'T').replace(/Z$/, '');
 }
 
+/** Generic UUID shape — Kick VOD page URLs use the new-format (v7) UUID here. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 interface KickPlaybackUrl {
   vod?: string | null;
   live?: string | null;
@@ -117,6 +120,14 @@ export async function listAllKickVods(channelName: string, sessionId?: string): 
   return result.data;
 }
 
+/**
+ * Fetch a single archived VOD by its numeric platform ID. Also accepts the
+ * new-format (v7) UUID from a `kick.com/{channel}/videos/{uuid}` URL: Kick's
+ * web API identifies VODs by UUID while the legacy v2 list only exposes
+ * numeric ids, so a UUID is bridged via the v1 WebVideo list
+ * (UUID -> start_time -> numeric v2 entry). Throws `VodNotFoundError` when
+ * neither form matches.
+ */
 export async function getVod(channelName: string, vodId: string, sessionId?: string): Promise<KickVod> {
   const result = await fetchUrl<KickVod[]>(`${Kick.API_BASE}/api/v2/channels/${channelName}/videos`, { sessionId });
 
@@ -130,16 +141,52 @@ export async function getVod(channelName: string, vodId: string, sessionId?: str
     throw new VodNotFoundError(vodId, 'kick api response');
   }
 
+  const numericId = Number(vodId);
   const video = dataArray.find((v): v is KickVod => {
     if (typeof v !== 'object') return false;
-    return v.id === Number(vodId);
+    return v.id === numericId;
   });
 
-  if (video == null) {
+  if (video != null) {
+    return video;
+  }
+
+  if (!Number.isNaN(numericId)) {
+    // Numeric id that simply isn't in the list — no UUID fallback to try.
     throw new VodNotFoundError(vodId, 'kick api');
   }
 
-  return video;
+  // Not a number: only worth bridging if it actually looks like a UUID.
+  if (!UUID_RE.test(vodId)) {
+    throw new VodNotFoundError(vodId, 'kick api');
+  }
+
+  const channelId = dataArray[0]?.channel_id;
+  if (channelId == null) {
+    throw new VodNotFoundError(vodId, 'kick api');
+  }
+
+  const webResult = await request<{ data: KickWebVideo[] }>(
+    `${Kick.WEB_API_BASE}/api/v1/channels/${channelId}/videos`,
+    { timeoutMs: Kick.API_TIMEOUT_MS }
+  );
+
+  const webList = Array.isArray(webResult.data) ? webResult.data : [];
+  const webVideo = webList.find((w) => w.id === vodId);
+
+  if (webVideo == null) {
+    throw new VodNotFoundError(vodId, 'kick api');
+  }
+
+  const startKey = normalizeKickStartTime(webVideo.start_time);
+  const bridged = dataArray.find((v) => normalizeKickStartTime(v.start_time) === startKey);
+
+  if (bridged == null) {
+    throw new VodNotFoundError(vodId, 'kick api');
+  }
+
+  log.info({ vodId, numericVodId: bridged.id }, 'Bridged Kick VOD UUID to numeric id via WebVideo list');
+  return bridged;
 }
 
 /**
