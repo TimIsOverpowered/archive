@@ -23,6 +23,7 @@ import {
   type FetchPlaylistResult,
   fetchKickPlaylist,
   fetchTwitchPlaylist,
+  localizeM3u8,
   localSegmentName,
   resolveDownloadStrategy,
 } from './hls-utils.ts';
@@ -386,7 +387,10 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
         }
       }
 
-      await writeFile(ctx.m3u8Path, variantM3u8String);
+      // Write the localized playlist to disk so downstream consumers (ffmpeg,
+      // ffprobe, copy worker) read segments from the VOD directory instead of
+      // re-fetching absolute URIs over the network.
+      await writeFile(ctx.m3u8Path, localizeM3u8(variantM3u8String));
 
       const result = filterNewSegments(segments, downloadedSegments, lastSegmentUri, noChangePollCount);
 
@@ -506,7 +510,7 @@ async function downloadArchivedVod(ctx: ArchivedVodContext): Promise<void> {
 
   const { variantM3u8String, baseURL } = playlist;
 
-  await writeFile(m3u8Path, variantM3u8String);
+  await writeFile(m3u8Path, localizeM3u8(variantM3u8String));
 
   const parsed = HLS.parse(variantM3u8String) as HLS.types.MediaPlaylist;
   const rawSegments = (parsed.segments ?? []) as SegmentWithMap[];

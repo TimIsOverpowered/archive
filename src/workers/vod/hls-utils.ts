@@ -76,6 +76,33 @@ export function localSegmentName(uri: string): string {
   return uri;
 }
 
+const EXT_X_MAP_URI = /^(#EXT-X-MAP:.*URI=")([^"]+)(")/i;
+
+/**
+ * Rewrite a media playlist so every segment/init URI references the flat
+ * on-disk file names instead of absolute URLs (e.g. Kick/CloudFront VODs),
+ * letting ffmpeg/ffprobe read segments from the VOD directory without
+ * re-fetching over the network. Relative URIs are left untouched, and
+ * `-muted` suffixes survive so the mute-reconciliation logic still matches.
+ */
+export function localizeM3u8(content: string): string {
+  return content
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (trimmed === '') return line;
+      if (trimmed.startsWith('#')) {
+        const mapMatch = EXT_X_MAP_URI.exec(trimmed);
+        if (mapMatch != null && mapMatch[2] != null) {
+          return `${mapMatch[1]}${localSegmentName(mapMatch[2])}${mapMatch[3]}`;
+        }
+        return line;
+      }
+      return localSegmentName(trimmed);
+    })
+    .join('\n');
+}
+
 /**
  * Try candidate segment URIs in order. The first fetch that succeeds (or
  * fails with anything other than 403/404) decides the outcome: success

@@ -9,6 +9,7 @@ import {
   cleanupOrphanedTmpFiles,
   fetchFirstAvailableVariant,
   isSegmentUnavailableError,
+  localizeM3u8,
   localSegmentName,
   resolveSegmentUrl,
   trySegmentCandidates,
@@ -475,5 +476,65 @@ describe('localSegmentName', () => {
 
   it('should keep the extension so files are discoverable on resume', () => {
     assert.ok(localSegmentName('https://stream.kick.com/media/hls/1080p60/0.ts').endsWith('.ts'));
+  });
+});
+
+describe('localizeM3u8', () => {
+  it('should leave relative-URI playlists untouched', () => {
+    const playlist = ['#EXTM3U', '#EXT-X-TARGETDURATION:10', '#EXTINF:10.0,', 'seg001.ts', '#EXT-X-ENDLIST'].join('\n');
+    assert.equal(localizeM3u8(playlist), playlist);
+  });
+
+  it('should rewrite absolute segment URIs to basenames', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-TARGETDURATION:10',
+      '#EXTINF:10.0,',
+      'https://stream.kick.com/media/hls/1080p60/0.ts',
+      '#EXTINF:10.0,',
+      'https://stream.kick.com/media/hls/1080p60/1.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const localized = localizeM3u8(playlist);
+    assert.ok(localized.includes('\n0.ts\n'));
+    assert.ok(localized.includes('\n1.ts\n'));
+    assert.ok(!localized.includes('https://'));
+  });
+
+  it('should rewrite EXT-X-MAP URIs while preserving other attributes', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:7',
+      '#EXT-X-MAP:URI="https://cdn.kick.com/vod/init.mp4"',
+      '#EXTINF:10.0,',
+      'https://cdn.kick.com/vod/2214.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+
+    const localized = localizeM3u8(playlist);
+    assert.ok(localized.includes('#EXT-X-MAP:URI="init.mp4"'));
+    assert.ok(!localized.includes('https://'));
+  });
+
+  it('should preserve -muted suffixes for mute reconciliation', () => {
+    const playlist = ['#EXTM3U', '#EXTINF:10.0,', 'https://cdn.kick.com/vod/2215-muted.ts', '#EXT-X-ENDLIST'].join(
+      '\n'
+    );
+    assert.ok(localizeM3u8(playlist).includes('\n2215-muted.ts\n'));
+  });
+
+  it('should leave comment tags other than EXT-X-MAP untouched', () => {
+    const playlist = [
+      '#EXTM3U',
+      '#EXT-X-VERSION:3',
+      '#EXT-X-TARGETDURATION:10',
+      '#EXT-X-PLAYLIST-TYPE:VOD',
+      '#EXTINF:10.0,',
+      'seg001.ts',
+      '#EXT-X-ENDLIST',
+    ].join('\n');
+    assert.equal(localizeM3u8(playlist), playlist);
   });
 });

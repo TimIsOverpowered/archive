@@ -64,6 +64,36 @@ const mockGetVod: any = mock.fn(async () => ({
 }));
 const mockResolveKickSourceUrl: any = mock.fn(async () => null);
 
+const mockLocalSegmentName = (uri: string): string => {
+  if (/^https?:\/\//i.test(uri)) {
+    try {
+      const pathname = new URL(uri).pathname;
+      return pathname.substring(pathname.lastIndexOf('/') + 1) || 'segment';
+    } catch {
+      return 'segment';
+    }
+  }
+  return uri;
+};
+
+// Mirrors src/workers/vod/hls-utils.ts localizeM3u8
+const mockLocalizeM3u8 = (content: string): string =>
+  content
+    .split('\n')
+    .map((line) => {
+      const trimmed = line.trim();
+      if (trimmed === '') return line;
+      if (trimmed.startsWith('#')) {
+        const mapMatch = /^(#EXT-X-MAP:.*URI=")([^"]+)(")/i.exec(trimmed);
+        if (mapMatch != null && mapMatch[2] != null) {
+          return `${mapMatch[1]}${mockLocalSegmentName(mapMatch[2])}${mapMatch[3]}`;
+        }
+        return line;
+      }
+      return mockLocalSegmentName(trimmed);
+    })
+    .join('\n');
+
 let sessionCloseCalled = false;
 let logCalls: Array<{ level: string; args: unknown[] }> = [];
 
@@ -118,17 +148,8 @@ mock.module('../../../src/workers/vod/hls-utils.js', {
     fetchTwitchPlaylist: mockFetchTwitchPlaylist,
     fetchKickPlaylist: mockFetchKickPlaylist,
     resolveDownloadStrategy: mockResolveDownloadStrategy,
-    localSegmentName: (uri: string) => {
-      if (/^https?:\/\//i.test(uri)) {
-        try {
-          const pathname = new URL(uri).pathname;
-          return pathname.substring(pathname.lastIndexOf('/') + 1) || 'segment';
-        } catch {
-          return 'segment';
-        }
-      }
-      return uri;
-    },
+    localSegmentName: mockLocalSegmentName,
+    localizeM3u8: mockLocalizeM3u8,
   },
 });
 
@@ -642,6 +663,33 @@ describe('downloadHlsStream', () => {
       await downloadHlsStream(buildOptions({ platform: PLATFORMS.KICK, platformUserId: 'user-1', isLive: false }));
 
       assert.strictEqual(mockCreateSession.mock.callCount(), 1);
+    });
+
+    it('should write a localized m3u8 when the playlist uses absolute URIs', async () => {
+      mockFetchKickPlaylist.mock.mockImplementation(async () => ({
+        variantM3u8String: [
+          '#EXTM3U',
+          '#EXT-X-VERSION:7',
+          '#EXT-X-TARGETDURATION:10',
+          '#EXT-X-MAP:URI="https://cdn.kick.com/vod/init.mp4"',
+          '#EXTINF:10.0,',
+          'https://cdn.kick.com/vod/2214.ts',
+          '#EXTINF:10.0,',
+          'https://cdn.kick.com/vod/2215.ts',
+          '#EXT-X-ENDLIST',
+        ].join('\n'),
+        baseURL: 'https://cdn.kick.com/vod',
+      }));
+
+      await downloadHlsStream(buildOptions({ platform: PLATFORMS.KICK, platformUserId: 'user-1', isLive: false }));
+
+      const write = mockFsWriteFile.mock.calls[0];
+      assert.ok(write != null, 'expected the playlist write');
+      const content = String(write.arguments[1]);
+      assert.ok(content.includes('#EXT-X-MAP:URI="init.mp4"'), 'EXT-X-MAP should reference the local init file');
+      assert.ok(content.includes('\n2214.ts\n'), 'segment should be referenced by local name');
+      assert.ok(content.includes('\n2215.ts\n'), 'segment should be referenced by local name');
+      assert.ok(!content.includes('https://'), 'playlist should contain no absolute URLs');
     });
 
     it('should rewrite -muted Twitch segments to prefer the original names', async () => {
