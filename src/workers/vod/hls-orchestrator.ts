@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import HLS from 'hls-parser';
 import { Hls } from '../../constants.ts';
 import { isVodLiveById } from '../../db/queries/vods.ts';
-import { updateChapterDuringDownload } from '../../services/kick/index.ts';
+import { getVod, resolveKickSourceUrl, updateChapterDuringDownload } from '../../services/kick/index.ts';
 import type { TenantContext } from '../../types/context.ts';
 import { PLATFORMS, type Platform } from '../../types/platforms.ts';
 import { createAutoLogger } from '../../utils/auto-tenant-logger.ts';
@@ -23,6 +23,7 @@ import {
   type FetchPlaylistResult,
   fetchKickPlaylist,
   fetchTwitchPlaylist,
+  localSegmentName,
   resolveDownloadStrategy,
 } from './hls-utils.ts';
 
@@ -95,6 +96,8 @@ export async function downloadHlsStream(options: HlsDownloadOptions): Promise<Hl
         impitSession,
         log,
         concurrency: Hls.SEGMENT_CONCURRENCY,
+        platformUserId: options.platformUserId,
+        platformUsername: options.platformUsername,
         onProgress,
       });
     } else {
@@ -229,9 +232,10 @@ export function filterNewSegments(
   lastSegmentUri: string | null,
   noChangeCount: number
 ): HlsSegmentFilterResult {
-  const currentLastUri = segments.at(-1)?.uri ?? '';
+  const lastSegment = segments.at(-1);
+  const currentLastUri = lastSegment != null ? localSegmentName(lastSegment.uri) : '';
 
-  if (currentLastUri != null && currentLastUri !== '' && currentLastUri === lastSegmentUri) {
+  if (currentLastUri !== '' && currentLastUri === lastSegmentUri) {
     noChangeCount++;
   } else {
     lastSegmentUri = currentLastUri;
@@ -240,7 +244,7 @@ export function filterNewSegments(
 
   const isStreamEnd = noChangeCount >= Hls.NO_CHANGE_THRESHOLD;
 
-  const newSegments = segments.filter((seg) => !downloadedSegments.has(seg.uri));
+  const newSegments = segments.filter((seg) => !downloadedSegments.has(localSegmentName(seg.uri)));
 
   return { newSegments, isStreamEnd, newLastSegmentUri: currentLastUri, newNoChangeCount: noChangeCount };
 }
@@ -278,7 +282,42 @@ interface LivePollingContext {
   impitSession: ImpitSession | null;
   log: AppLogger;
   concurrency: number;
+  /** Platform account identity, used to re-resolve a missing Kick source URL. */
+  platformUserId?: string | undefined;
+  platformUsername?: string | undefined;
   onProgress?: ((segmentsDownloaded: number, totalSegments: number) => void) | undefined;
+}
+
+/**
+ * Best-effort re-resolution of a Kick source URL for the live poll loop, used
+ * when the URL captured at enqueue time is missing (e.g. the playback API was
+ * not ready when the stream first went live). Resolves once and mutates
+ * ctx.sourceUrl so subsequent polls reuse it. Transient failures leave it unset
+ * so the next poll retries; a deleted VOD throws VodNotFoundError.
+ */
+async function ensureKickSourceUrl(ctx: LivePollingContext): Promise<void> {
+  if (ctx.sourceUrl != null && ctx.sourceUrl !== '') {
+    return;
+  }
+  const { platformUsername, platformUserId, log, vodId } = ctx;
+  if (platformUsername == null) {
+    return;
+  }
+
+  try {
+    const vod = await getVod(platformUsername, vodId, `kick-${platformUserId ?? ''}`);
+    const sourceUrl = await resolveKickSourceUrl(vod);
+    if (sourceUrl != null) {
+      ctx.sourceUrl = sourceUrl;
+      log.info({ vodId }, 'Re-resolved Kick source URL for live poll loop');
+    }
+  } catch (error) {
+    if (error instanceof VodNotFoundError) {
+      throw error;
+    }
+    // Transient failure — leave sourceUrl unset; the next poll will retry.
+    log.debug({ vodId, err: extractErrorDetails(error).message }, 'Kick source URL not resolvable yet');
+  }
 }
 
 async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
@@ -309,6 +348,13 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
         break;
       }
 
+      // Kick: if the enqueue-time source URL is missing, resolve it now so the
+      // loop is self-sufficient (retries naturally on the next poll until it
+      // succeeds or the VOD is gone).
+      if (platform === PLATFORMS.KICK) {
+        await ensureKickSourceUrl(ctx);
+      }
+
       const playlist = await fetchPlaylist(ctx, {
         attempts: 3,
         baseDelayMs: 2000,
@@ -327,9 +373,13 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
       const parsed = HLS.parse(variantM3u8String) as HLS.types.MediaPlaylist;
       const segments = parsed.segments ?? [];
 
-      // Seed media position for resumed downloads (segments already on disk)
+      // Seed media position for resumed downloads (segments already on disk).
+      // downloadSegment keys and on-disk filenames use path-safe local names,
+      // so the duration map is keyed the same way.
       if (mediaTimeSeconds === 0) {
-        const durationMap = new Map<string, number>(segments.map((seg) => [seg.uri, seg.duration ?? 0]));
+        const durationMap = new Map<string, number>(
+          segments.map((seg) => [localSegmentName(seg.uri), seg.duration ?? 0])
+        );
         for (const uri of downloadedSegments) {
           const d = durationMap.get(uri);
           if (d != null) mediaTimeSeconds += d;
@@ -362,9 +412,12 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
         const newSegmentsTyped = result.newSegments as SegmentWithMap[];
         for (const seg of newSegmentsTyped) {
           const mapUri = seg.map?.uri;
-          if (mapUri != null && !downloadedSegments.has(mapUri)) {
-            downloadedSegments.add(mapUri);
-            segmentsToDownload.push({ uri: mapUri });
+          if (mapUri != null) {
+            const localMapName = localSegmentName(mapUri);
+            if (!downloadedSegments.has(localMapName)) {
+              downloadedSegments.add(localMapName);
+              segmentsToDownload.push({ uri: mapUri });
+            }
           }
           segmentsToDownload.push(seg);
         }
@@ -382,7 +435,7 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
         );
 
         for (const seg of result.newSegments) {
-          downloadedSegments.add(seg.uri);
+          downloadedSegments.add(localSegmentName(seg.uri));
           mediaTimeSeconds += seg.duration ?? 0;
         }
       }

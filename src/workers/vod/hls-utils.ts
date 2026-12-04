@@ -43,6 +43,39 @@ export function isSegmentUnavailableError(error: unknown): boolean {
   return false;
 }
 
+const ABSOLUTE_URI = /^https?:\/\//i;
+
+/**
+ * Resolve a (possibly absolute) segment URI against the variant playlist base.
+ * Absolute URIs (used by some Kick/CloudFront playlists) are returned unchanged;
+ * relative URIs are joined onto `baseURL`.
+ */
+export function resolveSegmentUrl(baseURL: string, uri: string): string {
+  if (ABSOLUTE_URI.test(uri)) {
+    return uri;
+  }
+  const base = baseURL.endsWith('/') ? baseURL : `${baseURL}/`;
+  return `${base}${uri}`;
+}
+
+/**
+ * A path-safe local filename for a (possibly absolute) segment URI. Absolute
+ * URIs reduce to their basename so they can be stored as flat files inside the
+ * VOD directory; relative URIs are used as-is.
+ */
+export function localSegmentName(uri: string): string {
+  if (ABSOLUTE_URI.test(uri)) {
+    try {
+      const pathname = new URL(uri).pathname;
+      const name = pathname.substring(pathname.lastIndexOf('/') + 1);
+      return name || 'segment';
+    } catch {
+      return 'segment';
+    }
+  }
+  return uri;
+}
+
 /**
  * Try candidate segment URIs in order. The first fetch that succeeds (or
  * fails with anything other than 403/404) decides the outcome: success
@@ -156,11 +189,11 @@ export async function downloadSegmentsParallel(
       }
 
       const candidates = [segment.uri, ...(segment.fallbackUris ?? [])];
-      const tempPath = `${pathMod.join(vodDir, segment.uri)}.tmp`;
+      const tempPath = `${pathMod.join(vodDir, localSegmentName(segment.uri))}.tmp`;
 
-      const candidateExists = (await Promise.all(candidates.map((uri) => fileExists(pathMod.join(vodDir, uri))))).some(
-        (found) => found
-      );
+      const candidateExists = (
+        await Promise.all(candidates.map((uri) => fileExists(pathMod.join(vodDir, localSegmentName(uri)))))
+      ).some((found) => found);
 
       if (candidateExists) {
         completedCount++;
@@ -185,8 +218,9 @@ export async function downloadSegmentsParallel(
           await sleep(jitter(5));
 
           const fetchSegment = async (uri: string): Promise<void> => {
+            const segmentUrl = resolveSegmentUrl(baseURL, uri);
             if (strategy.type === 'fetch') {
-              const response = await request(`${baseURL}/${uri}`, {
+              const response = await request(segmentUrl, {
                 responseType: 'response',
                 signal: strategy.signal,
                 timeoutMs: 30000,
@@ -203,7 +237,7 @@ export async function downloadSegmentsParallel(
               const writer = fs.createWriteStream(tempPath);
               await pipeline(response.body, writer);
             } else {
-              await strategy.session.streamToFile(`${baseURL}/${uri}`, tempPath, {
+              await strategy.session.streamToFile(segmentUrl, tempPath, {
                 timeoutMs: 30000,
                 attempts: retryAttempts,
                 ...(strategy.signal != null && { signal: strategy.signal }),
@@ -221,7 +255,7 @@ export async function downloadSegmentsParallel(
           });
         });
 
-        await fs.promises.rename(tempPath, pathMod.join(vodDir, succeededUri));
+        await fs.promises.rename(tempPath, pathMod.join(vodDir, localSegmentName(succeededUri)));
         completedCount++;
 
         if (onProgress && totalSegments > 0) {

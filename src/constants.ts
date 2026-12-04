@@ -109,6 +109,8 @@ export const Kick = {
   API_TIMEOUT_MS: 30_000,
   LIVE_API_TIMEOUT_MS: 30_000,
   API_BASE: 'https://kick.com',
+  /** Web API host for the WebVideo list and the stream playback endpoint. */
+  WEB_API_BASE: 'https://web.kick.com',
   SUBCATEGORIES_URL: 'https://kick.com/api/v1/subcategories',
   CHAT_BLOCK_DURATION_MS: 5 * 60 * 1000,
   CHAT_API_TIMEOUT_MS: 15_000,

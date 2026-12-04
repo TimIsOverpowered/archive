@@ -3,7 +3,8 @@ import { Kick } from '../../constants.ts';
 import { VodNotFoundError } from '../../utils/domain-errors.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import { fetchUrl } from '../../utils/flaresolverr-client.ts';
-import { createSession } from '../../utils/impit-wrapper.ts';
+import { request } from '../../utils/http-client.ts';
+import { HttpError } from '../../utils/http-error.ts';
 import { childLogger } from '../../utils/logger.ts';
 
 const log = childLogger({ module: 'kick-vod' });
@@ -64,27 +65,38 @@ export interface KickVod {
   }> | null;
 }
 
-function getKickParsedM3u8(m3u8: string, baseURL: string): string | null {
-  try {
-    const parsed = HLS.parse(m3u8);
+/**
+ * A VOD item from Kick's Web API (v1) "WebVideo" list. Its `id` is the
+ * new-format (v7) UUID required by the stream playback endpoint, which the
+ * v2 list's `video.uuid` does not satisfy.
+ */
+export interface KickWebVideo {
+  id: string;
+  start_time: string;
+  end_time?: string | null;
+  duration?: number | null;
+  title?: string | null;
+  is_live?: boolean;
+  status?: string;
+  channel?: { id: number; slug?: string; username?: string } | null;
+}
 
-    if (!('variants' in parsed) || parsed.variants.length === 0) {
-      return null;
-    }
+/** Normalise a Kick start_time so v2 (`2026-12-03 20:00:20`) and v1 (`2026-12-03T20:00:20Z`) forms compare equal. */
+function normalizeKickStartTime(value: string | null | undefined): string {
+  if (value == null) return '';
+  return value.replace(' ', 'T').replace(/Z$/, '');
+}
 
-    const bestVariant = parsed.variants[0];
-    if (bestVariant == null) return null;
+interface KickPlaybackUrl {
+  vod?: string | null;
+  live?: string | null;
+  dvr?: string | null;
+  [key: string]: unknown;
+}
 
-    if (bestVariant.uri == null || bestVariant.uri === '') {
-      return null;
-    }
-
-    return `${baseURL}/${bestVariant.uri}`;
-  } catch (error) {
-    const details = extractErrorDetails(error);
-    log.debug({ details }, 'Failed to parse HLS master playlist');
-    return null;
-  }
+interface KickPlaybackResponse {
+  playback_url?: KickPlaybackUrl | null;
+  video_session?: Record<string, unknown> | null;
 }
 
 /**
@@ -130,31 +142,86 @@ export async function getVod(channelName: string, vodId: string, sessionId?: str
   return video;
 }
 
-export async function getKickParsedM3u8ForFfmpeg(sourceUrl: string, platformUserId: string): Promise<string | null> {
-  const session = createSession(`kick-${platformUserId}`);
+/**
+ * Resolve the stable HLS variant playlist URL for a Kick VOD via the stream
+ * playback API.
+ *
+ * The v2 list no longer returns a playable `source`, and its `video.uuid` is
+ * the legacy format the playback API rejects. So we bridge to the new-format
+ * UUID using Kick's v1 WebVideo list (matched by normalised start_time), call
+ * the playback endpoint, and return the best variant URL from the master
+ * playlist it yields.
+ *
+ * Returns `null` when a URL cannot be determined right now (e.g. the VOD is
+ * not yet in the WebVideo list, or a transient API failure) so callers can
+ * retry. Throws `VodNotFoundError` when the playback API reports the VOD is
+ * gone (deleted/pruned).
+ */
+export async function resolveKickSourceUrl(vod: KickVod): Promise<string | null> {
+  const channelId = vod.channel_id;
+  const startKey = normalizeKickStartTime(vod.start_time);
 
   try {
-    const m3u8Content = await session.fetchText(sourceUrl);
+    // 1. Bridge v2 -> v1 WebVideo to obtain the new-format UUID.
+    const webResult = await request<{ data: KickWebVideo[] }>(
+      `${Kick.WEB_API_BASE}/api/v1/channels/${channelId}/videos`,
+      { timeoutMs: Kick.API_TIMEOUT_MS }
+    );
 
-    if (m3u8Content == null || m3u8Content === '') {
-      throw new Error('Empty HLS playlist response from Kick');
+    const webList = Array.isArray(webResult.data) ? webResult.data : [];
+    const match = webList.find((w) => normalizeKickStartTime(w.start_time) === startKey);
+
+    if (match == null) {
+      log.warn({ vodId: vod.id, channelId, startKey }, 'Kick VOD not found in WebVideo list');
+      return null;
     }
 
-    let m3u8Url: string | null;
-
-    if (sourceUrl.includes('master.m3u8')) {
-      const baseURL = sourceUrl.replace('/master.m3u8', '');
-      m3u8Url = getKickParsedM3u8(m3u8Content, baseURL);
-
-      if (m3u8Url == null || m3u8Url === '') {
-        throw new Error('No video variants found in HLS playlist');
+    // 2. Ask the playback API for the VOD manifest URL.
+    let playback: KickPlaybackResponse;
+    try {
+      playback = await request<KickPlaybackResponse>(`${Kick.WEB_API_BASE}/api/v1/stream/${match.id}/playback`, {
+        method: 'POST',
+        headers: { Origin: 'https://kick.com', Referer: 'https://kick.com/' },
+        body: {
+          video_player: { player: {} },
+          video_session: {},
+          user_session: { non_personalised_ads: true },
+        },
+        timeoutMs: Kick.API_TIMEOUT_MS,
+      });
+    } catch (error) {
+      if (error instanceof HttpError && error.statusCode === 404) {
+        throw new VodNotFoundError(String(vod.id), 'kick playback api');
       }
-    } else {
-      m3u8Url = sourceUrl;
+      throw error;
     }
 
-    return m3u8Url;
-  } finally {
-    session.close();
+    const manifestUrl = playback.playback_url?.vod ?? null;
+    if (manifestUrl == null || manifestUrl === '') {
+      log.warn({ vodId: vod.id, webVideoId: match.id }, 'No vod playback_url in Kick playback response');
+      return null;
+    }
+
+    // 3. Fetch the (tokenised) master playlist and pick the best variant.
+    //    The variant URL itself is untokenised and stable, so it is safe to
+    //    persist on the job / replay loop.
+    const masterContent = await request(manifestUrl, { responseType: 'text', timeoutMs: Kick.API_TIMEOUT_MS });
+    const parsed = HLS.parse(masterContent) as HLS.types.MasterPlaylist;
+    const bestVariant = parsed.variants?.[0];
+
+    if (bestVariant == null || bestVariant.uri == null || bestVariant.uri === '') {
+      log.warn({ vodId: vod.id }, 'No video variants found in Kick master playlist');
+      return null;
+    }
+
+    log.debug({ vodId: vod.id, webVideoId: match.id }, 'Resolved Kick source URL via playback API');
+    return bestVariant.uri;
+  } catch (error) {
+    if (error instanceof VodNotFoundError) {
+      throw error;
+    }
+    const details = extractErrorDetails(error);
+    log.warn({ vodId: vod.id, channelId, ...details }, 'Failed to resolve Kick source URL via playback API');
+    return null;
   }
 }

@@ -11,7 +11,14 @@ import type {
   VodCreateData,
   VodUpdateData,
 } from '../platforms/strategy.ts';
-import { finalizeKickChapters, getKickStreamStatus, getLatestKickVodObject, getVod, listAllKickVods } from './index.ts';
+import {
+  finalizeKickChapters,
+  getKickStreamStatus,
+  getLatestKickVodObject,
+  getVod,
+  listAllKickVods,
+  resolveKickSourceUrl,
+} from './index.ts';
 export const strategy: PlatformStrategy<VodCreateData, VodUpdateData> = {
   async checkStreamStatus(ctx): Promise<PlatformStreamStatus | null> {
     const { config, platform } = ctx;
@@ -43,13 +50,17 @@ export const strategy: PlatformStrategy<VodCreateData, VodUpdateData> = {
 
     const vodData = await getVod(cfg.platformUsername, vodId, `kick-${cfg.platformUserId}`);
 
+    // Kick no longer returns a playable `source`; resolve the real variant
+    // playlist URL via the playback API (returns null when not resolvable yet).
+    const sourceUrl = await resolveKickSourceUrl(vodData);
+
     return {
       id: `${vodData.id}`,
       title: vodData.session_title ?? '',
       createdAt: toUtcISO(vodData.created_at),
       duration: Math.floor(Number(vodData.duration) / 1000),
       streamId: `${vodData.id}`,
-      sourceUrl: vodData.source ?? undefined,
+      sourceUrl,
     };
   },
 
@@ -62,6 +73,9 @@ export const strategy: PlatformStrategy<VodCreateData, VodUpdateData> = {
     const vods = await listAllKickVods(cfg.platformUsername, `kick-${cfg.platformUserId}`);
 
     // Kick returns newest-first; reverse so backfill starts from the oldest VOD.
+    // sourceUrl is intentionally left unset: the archived download path resolves
+    // it on demand (see runVodDownload) so we don't call the playback API for
+    // every listed VOD up front.
     return vods
       .slice()
       .reverse()
@@ -71,7 +85,6 @@ export const strategy: PlatformStrategy<VodCreateData, VodUpdateData> = {
         createdAt: toUtcISO(vod.created_at),
         duration: Math.floor(Number(vod.duration) / 1000),
         streamId: `${vod.id}`,
-        sourceUrl: vod.source ?? undefined,
       }));
   },
 
@@ -92,13 +105,18 @@ export const strategy: PlatformStrategy<VodCreateData, VodUpdateData> = {
       return null;
     }
 
+    // Kick no longer returns a playable `source`; resolve the real variant
+    // playlist URL via the playback API. May be null if not resolvable yet —
+    // the live poll loop re-resolves on demand as a fallback.
+    const sourceUrl = await resolveKickSourceUrl(vodObject);
+
     return {
       id: String(vodObject.id),
       title: vodObject.session_title ?? '',
       createdAt: toUtcISO(vodObject.created_at),
       duration: 0,
       streamId,
-      sourceUrl: vodObject.source ?? undefined,
+      sourceUrl,
     };
   },
 

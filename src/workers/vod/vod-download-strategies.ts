@@ -1,6 +1,6 @@
 import type { TenantConfig } from '../../config/types.ts';
 import { Twitch } from '../../constants.ts';
-import { getKickParsedM3u8ForFfmpeg, getVod as getKickVod } from '../../services/kick/index.ts';
+import { getVod as getKickVod, resolveKickSourceUrl } from '../../services/kick/index.ts';
 import { getVodTokenSig } from '../../services/twitch/index.ts';
 import { PLATFORMS, type Platform } from '../../types/platforms.ts';
 import { ConfigNotConfiguredError } from '../../utils/domain-errors.ts';
@@ -49,14 +49,12 @@ async function downloadKickVodWithFfmpeg(
 
   const vodMetadata = await getKickVod(username, vodId, `kick-${config.kick?.id ?? ''}`);
 
-  if (vodMetadata?.source == null || vodMetadata?.source === '') {
-    throw new Error('VOD source URL not available');
-  }
-
-  const m3u8Url = await getKickParsedM3u8ForFfmpeg(vodMetadata.source, config.kick?.id ?? '');
+  // Kick no longer returns a playable `source` field; resolve the stable
+  // variant playlist URL via the playback API (same resolver the HLS path uses).
+  const m3u8Url = await resolveKickSourceUrl(vodMetadata);
 
   if (m3u8Url == null || m3u8Url === '') {
-    throw new Error('Failed to parse Kick HLS playlist');
+    throw new Error('Failed to resolve Kick VOD source URL for ffmpeg download');
   }
 
   let kickFfmpegCmd: string | undefined;

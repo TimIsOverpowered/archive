@@ -9,6 +9,8 @@ import {
   cleanupOrphanedTmpFiles,
   fetchFirstAvailableVariant,
   isSegmentUnavailableError,
+  localSegmentName,
+  resolveSegmentUrl,
   trySegmentCandidates,
 } from '../../../src/workers/vod/hls-utils.ts';
 
@@ -412,5 +414,66 @@ describe('trySegmentCandidates', () => {
       }),
       (err: unknown) => err instanceof HttpError && err.statusCode === 404
     );
+  });
+});
+
+describe('resolveSegmentUrl', () => {
+  it('should join relative URIs onto the base URL', () => {
+    assert.equal(
+      resolveSegmentUrl('https://stream.kick.com/media/hls/1080p60', '0.ts'),
+      'https://stream.kick.com/media/hls/1080p60/0.ts'
+    );
+  });
+
+  it('should not double a slash when the base already ends with one', () => {
+    assert.equal(
+      resolveSegmentUrl('https://stream.kick.com/media/hls/1080p60/', '0.ts'),
+      'https://stream.kick.com/media/hls/1080p60/0.ts'
+    );
+  });
+
+  it('should return absolute http URIs unchanged', () => {
+    const uri = 'https://d1m7jfoe9zdc1j.cloudfront.net/media/hls/1080p60/0.ts';
+    assert.equal(resolveSegmentUrl('https://stream.kick.com/media/hls', uri), uri);
+  });
+
+  it('should return absolute https URIs unchanged regardless of the base host', () => {
+    const uri = 'https://cloudfront.example.com/vod/0.ts';
+    assert.equal(resolveSegmentUrl('https://example.com/base', uri), uri);
+  });
+
+  it('should join URIs that contain sub-path directories', () => {
+    assert.equal(
+      resolveSegmentUrl('https://cdn.example.com/base', 'sub/1080p60/0.ts'),
+      'https://cdn.example.com/base/sub/1080p60/0.ts'
+    );
+  });
+});
+
+describe('localSegmentName', () => {
+  it('should return relative URIs as-is', () => {
+    assert.equal(localSegmentName('0.ts'), '0.ts');
+    assert.equal(localSegmentName('sub/1080p60/0.ts'), 'sub/1080p60/0.ts');
+  });
+
+  it('should reduce absolute URIs to their basename', () => {
+    assert.equal(localSegmentName('https://stream.kick.com/media/hls/1080p60/0.ts'), '0.ts');
+    assert.equal(localSegmentName('https://cloudfront.example.com/vod/1080p60/segment-123.ts'), 'segment-123.ts');
+  });
+
+  it('should return a safe fallback when the URL cannot be parsed', () => {
+    // A URI that matches the absolute pattern but is not a valid URL.
+    assert.equal(localSegmentName('https://'), 'segment');
+  });
+
+  it('should produce distinct names for distinct absolute segments', () => {
+    assert.notEqual(
+      localSegmentName('https://stream.kick.com/media/hls/1080p60/0.ts'),
+      localSegmentName('https://stream.kick.com/media/hls/1080p60/1.ts')
+    );
+  });
+
+  it('should keep the extension so files are discoverable on resume', () => {
+    assert.ok(localSegmentName('https://stream.kick.com/media/hls/1080p60/0.ts').endsWith('.ts'));
   });
 });

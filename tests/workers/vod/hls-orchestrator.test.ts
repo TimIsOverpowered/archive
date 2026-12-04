@@ -56,6 +56,13 @@ const mockGetVodFilePath: any = mock.fn(() => '/tmp/test-vods/test-tenant/vod-12
 const mockUpdateChapterDuringDownload: any = mock.fn(async () => {});
 const mockUpdateVodDurationDuringDownload: any = mock.fn(async () => {});
 const mockIsVodLiveById: any = mock.fn(async () => true);
+const mockGetVod: any = mock.fn(async () => ({
+  id: 1,
+  channel_id: 1,
+  start_time: '2026-01-01 00:00:00',
+  session_title: 'test',
+}));
+const mockResolveKickSourceUrl: any = mock.fn(async () => null);
 
 let sessionCloseCalled = false;
 let logCalls: Array<{ level: string; args: unknown[] }> = [];
@@ -111,6 +118,17 @@ mock.module('../../../src/workers/vod/hls-utils.js', {
     fetchTwitchPlaylist: mockFetchTwitchPlaylist,
     fetchKickPlaylist: mockFetchKickPlaylist,
     resolveDownloadStrategy: mockResolveDownloadStrategy,
+    localSegmentName: (uri: string) => {
+      if (/^https?:\/\//i.test(uri)) {
+        try {
+          const pathname = new URL(uri).pathname;
+          return pathname.substring(pathname.lastIndexOf('/') + 1) || 'segment';
+        } catch {
+          return 'segment';
+        }
+      }
+      return uri;
+    },
   },
 });
 
@@ -124,6 +142,8 @@ mock.module('../../../src/workers/utils/ffmpeg.js', {
 mock.module('../../../src/services/kick/index.js', {
   namedExports: {
     updateChapterDuringDownload: mockUpdateChapterDuringDownload,
+    getVod: mockGetVod,
+    resolveKickSourceUrl: mockResolveKickSourceUrl,
   },
 });
 
@@ -555,6 +575,8 @@ describe('downloadHlsStream', () => {
     mockUpdateChapterDuringDownload.mock.resetCalls();
     mockUpdateVodDurationDuringDownload.mock.resetCalls();
     mockIsVodLiveById.mock.resetCalls();
+    mockGetVod.mock.resetCalls();
+    mockResolveKickSourceUrl.mock.resetCalls();
   });
 
   describe('archived VOD path', () => {
