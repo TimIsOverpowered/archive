@@ -32,10 +32,13 @@ export interface LiveProcessorContext extends BaseWorkerContext {
   startedAt?: string | undefined;
   sourceUrl?: string | undefined;
   streamerName: string;
+  /** Admin cancel signal (reason 'stop' = finish gracefully, otherwise abort). */
+  signal?: AbortSignal | undefined;
 }
 
 export async function buildLiveProcessorContext(
-  job: Job<LiveDownloadJob, unknown, string>
+  job: Job<LiveDownloadJob, unknown, string>,
+  signal?: AbortSignal
 ): Promise<LiveProcessorContext> {
   const { dbId, vodId, platform, tenantId, platformUserId, platformUsername, startedAt, sourceUrl } = job.data;
 
@@ -65,6 +68,7 @@ export async function buildLiveProcessorContext(
     streamerName,
     alerts,
     messageId,
+    signal,
   };
 }
 
@@ -90,6 +94,8 @@ export async function runDownload(ctx: LiveProcessorContext): Promise<LivePhaseR
       isLive: true,
       discordMessageId: ctx.messageId ?? undefined,
       streamerName: ctx.streamerName,
+      signal: ctx.signal,
+      pruneSegmentsAfterConvert: ctx.config.settings.saveHLS !== true,
       onProgress: (segmentsDownloaded, duration) => {
         void ctx.job.updateProgress(segmentsDownloaded).catch(() => {});
         safeUpdateAlert(

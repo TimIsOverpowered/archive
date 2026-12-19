@@ -36,3 +36,4 @@ export default async function adminRoutes(fastify: FastifyInstance, _options: Ad
 
 export { default as authRoutes } from './auth.routes.ts';
 export { default as tenantsRoutes } from './tenants.routes.ts';
+export { default as jobsRoutes } from './jobs.routes.ts';

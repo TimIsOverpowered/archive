@@ -21,7 +21,12 @@ interface HlsToMp4Options {
   onProgress?: (percent: number) => void;
   isFmp4?: boolean;
   onStart?: (cmd: string) => void;
+  /** Kills ffmpeg when aborted (admin cancel). */
+  signal?: AbortSignal | undefined;
 }
+
+/** Number of trailing ffmpeg stderr characters kept for error messages. */
+const STDERR_TAIL_CHARS = 2000;
 
 /**
  * Detects if HLS playlist uses fragmented MP4 segments.
@@ -60,13 +65,25 @@ function runFfmpeg(
   args: string[],
   knownDuration: number | null,
   onProgress?: (percent: number) => void,
-  onStart?: (cmd: string) => void
+  onStart?: (cmd: string) => void,
+  signal?: AbortSignal
 ): Promise<void> {
   const cmdStr = `ffmpeg ${args.join(' ')}`;
 
   return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted === true) {
+      reject(new Error('FFmpeg not started: job cancelled'));
+      return;
+    }
     const proc = spawn('ffmpeg', args);
-    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart).then(resolve).catch(reject);
+    const onAbort = () => {
+      proc.kill('SIGKILL');
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart)
+      .then(resolve)
+      .catch(reject)
+      .finally(() => signal?.removeEventListener('abort', onAbort));
 
     proc.on('error', (err: Error) => {
       reject(err);
@@ -87,13 +104,21 @@ function trackProgress(
   onStart?: (cmd: string) => void
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
+    // Keep the end of stderr so failures say *why* (e.g. "No space left on device"),
+    // which lets callers wait for disk space instead of treating it as a hard failure.
+    let stderrTail = '';
+    proc.stderr?.on('data', (data: Buffer) => {
+      stderrTail = (stderrTail + data.toString()).slice(-STDERR_TAIL_CHARS);
+    });
+
     proc.on('close', (code) => {
       if (code === 0) {
         logger.info(`FFmpeg complete: ${cmd}`);
         resolve();
       } else {
-        logger.error({ code }, `FFmpeg failed: ${cmd}`);
-        reject(new Error(`FFmpeg exited with code ${code}`));
+        const lastLines = stderrTail.trim().split('\n').slice(-5).join(' | ');
+        logger.error({ code, stderr: lastLines }, `FFmpeg failed: ${cmd}`);
+        reject(new Error(`FFmpeg exited with code ${code}: ${lastLines}`));
       }
     });
 
@@ -142,9 +167,12 @@ export async function splitVideo(
   splitDuration: number,
   vodId: string,
   onProgress?: (percent: number, part: number) => void,
-  onStart?: (cmd: string) => void
+  onStart?: (cmd: string) => void,
+  /** Where to write the parts. Defaults to next to the source. */
+  outputDirOverride?: string
 ): Promise<string[]> {
-  const outputDir = path.dirname(filePath);
+  const outputDir = outputDirOverride ?? path.dirname(filePath);
+  await fsPromises.mkdir(outputDir, { recursive: true });
   const parts: string[] = [];
   const totalParts = Math.ceil(duration / splitDuration);
 
@@ -211,9 +239,12 @@ export async function trimVideo(
   duration: number,
   vodId: string,
   onProgress?: (percent: number) => void,
-  onStart?: (cmd: string) => void
+  onStart?: (cmd: string) => void,
+  /** Where to write the trimmed file. Defaults to next to the source. */
+  outputDirOverride?: string
 ): Promise<string> {
-  const outputDir = path.dirname(filePath);
+  const outputDir = outputDirOverride ?? path.dirname(filePath);
+  await fsPromises.mkdir(outputDir, { recursive: true });
   const outputFile = path.join(outputDir, `${vodId}-${start}-${duration}.mp4`);
 
   const args = [
@@ -600,7 +631,7 @@ export async function convertHlsToMp4(source: string, outputPath: string, option
   };
 
   try {
-    await runFfmpeg(args, knownDuration, options?.onProgress, customOnStart);
+    await runFfmpeg(args, knownDuration, options?.onProgress, customOnStart, options?.signal);
     await atomicReplaceFile(partPath, outputPath);
   } catch (err) {
     await deleteFileIfExists(partPath);

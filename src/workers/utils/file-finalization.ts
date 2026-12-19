@@ -3,7 +3,7 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { extractErrorDetails } from '../../utils/error.ts';
 import type { AppLogger } from '../../utils/logger.ts';
-import { atomicCopyFile } from './atomic-file.ts';
+import { atomicCopyFile, moveOrCopyFile } from './atomic-file.ts';
 
 const CHUNK_SIZE = 1024 * 1024;
 
@@ -80,16 +80,19 @@ export interface FinalizeFileOptions {
 export async function finalizeFile(options: FinalizeFileOptions): Promise<void> {
   const { filePath, destPath, tmpDir, saveMP4 = true, saveHLS, hlsDestDir, excludedPath, log, onProgress } = options;
 
-  if (saveMP4) {
-    await atomicCopyFile(filePath, destPath, {
-      log,
-      ...(onProgress != null && { onProgress }),
-    });
+  // HLS first, MP4 last: the MP4 may be *moved* out of tmpDir (rename), so if the HLS
+  // copy fails and the job retries, the MP4 is still where the retry expects it.
+  const tmpDirExists =
+    tmpDir != null &&
+    (await fsPromises
+      .access(tmpDir)
+      .then(() => true)
+      .catch(() => false));
 
-    log.info({ filePath, destPath }, 'Finalized MP4 to storage');
-  }
-
-  if ((saveHLS ?? false) === true && hlsDestDir != null && tmpDir != null) {
+  if ((saveHLS ?? false) === true && hlsDestDir != null && tmpDir != null && !tmpDirExists) {
+    // Another finalize for this VOD already moved everything and removed tmp.
+    log.info({ tmpDir, hlsDestDir }, 'Tmp dir already gone - HLS was finalized by an earlier run');
+  } else if ((saveHLS ?? false) === true && hlsDestDir != null && tmpDir != null) {
     const totalSize = await getDirSize(tmpDir, excludedPath);
     let cumulativeBytes = 0;
     const progressCb =
@@ -101,6 +104,20 @@ export async function finalizeFile(options: FinalizeFileOptions): Promise<void> 
         : undefined;
     await copyDirRecursive(tmpDir, hlsDestDir, excludedPath, progressCb);
     log.info({ tmpDir, hlsDestDir }, 'Finalized HLS files to storage');
+  }
+
+  if (saveMP4) {
+    const copyOptions = { log, ...(onProgress != null && { onProgress }) };
+    // The source is deleted with tmpDir right after, so a same-filesystem rename is
+    // safe and avoids holding two full copies of the VOD on disk.
+    const sourceIsInTmpDir = tmpDir != null && path.resolve(filePath).startsWith(path.resolve(tmpDir) + path.sep);
+    if (sourceIsInTmpDir) {
+      const moved = await moveOrCopyFile(filePath, destPath, copyOptions);
+      log.info({ filePath, destPath, moved }, 'Finalized MP4 to storage');
+    } else {
+      await atomicCopyFile(filePath, destPath, copyOptions);
+      log.info({ filePath, destPath }, 'Finalized MP4 to storage');
+    }
   }
 
   if (tmpDir != null) {

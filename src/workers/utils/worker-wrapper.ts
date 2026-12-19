@@ -1,4 +1,6 @@
-import type { Job, Processor } from 'bullmq';
+import { DelayedError, type Job, type Processor } from 'bullmq';
+import { Disk, Jobs } from '../../constants.ts';
+import { isNoSpaceError } from '../../utils/disk-space.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import type { AppLogger } from '../../utils/logger.ts';
 import { getLogger } from '../../utils/logger.ts';
@@ -19,6 +21,12 @@ export interface WorkerOutcome {
    * (retries exhausted or the error is unrecoverable).
    */
   willRetry: boolean;
+  /**
+   * True when the attempt failed because TMP_PATH ran out of space. The job is
+   * moved back to delayed (without using up an attempt) and its work dir is kept,
+   * so `finally` hooks must not reap it.
+   */
+  diskFull: boolean;
 }
 
 export interface WrapWorkerProcessorOptions<TCtx> {
@@ -43,22 +51,39 @@ function willBeRetried(job: Job, error: unknown): boolean {
   return (job.attemptsMade ?? 0) + 1 < attempts;
 }
 
+/**
+ * Builds the processor context. `signal` aborts when an admin cancels the job
+ * (BullMQ Worker.cancelJob); long-running processors should honour it.
+ */
 export function wrapWorkerProcessor<TJobData, TCtx extends { log: AppLogger }, TResult>(
-  buildCtx: (job: Job<TJobData>) => Promise<TCtx>,
+  buildCtx: (job: Job<TJobData>, signal?: AbortSignal) => Promise<TCtx>,
   processor: (ctx: TCtx) => Promise<TResult>,
   options: WrapWorkerProcessorOptions<TCtx>
 ): Processor<TJobData, TResult> {
   const { finally: finallyHook = noopFinally } = options;
 
-  return async (job: Job<TJobData>): Promise<TResult> => {
+  return async (job: Job<TJobData>, token?: string, signal?: AbortSignal): Promise<TResult> => {
     let ctx: TCtx | undefined;
-    let outcome: WorkerOutcome = { failed: false, willRetry: false };
+    let outcome: WorkerOutcome = { failed: false, willRetry: false, diskFull: false };
 
     try {
-      ctx = await buildCtx(job);
+      ctx = await buildCtx(job, signal);
       return await processor(ctx);
     } catch (error) {
-      outcome = { failed: true, error, willRetry: willBeRetried(job, error) };
+      // Out of disk space is an environmental condition, not a job bug: park the job
+      // as delayed (doesn't consume an attempt), keep its partial work, and try later.
+      const hardAborted = signal?.aborted === true && signal.reason !== Jobs.CANCEL_REASON_STOP;
+      if (isNoSpaceError(error) && token != null && !hardAborted) {
+        outcome = { failed: true, error, willRetry: true, diskFull: true };
+        const retryAt = Date.now() + Disk.WAIT_POLL_MS * 4;
+        (ctx?.log ?? getLogger()).warn(
+          { jobId: job.id, queue: job.queueName, retryAt },
+          'TMP_PATH is full - delaying job instead of failing it'
+        );
+        await job.moveToDelayed(retryAt, token);
+        throw new DelayedError();
+      }
+      outcome = { failed: true, error, willRetry: willBeRetried(job, error), diskFull: false };
       if (!ctx) {
         getLogger().error({ jobId: job.id, error: extractErrorDetails(error) }, 'Worker context build failed');
       } else {

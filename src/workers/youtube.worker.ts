@@ -9,6 +9,7 @@ import { createAutoLogger } from '../utils/auto-tenant-logger.ts';
 import { resetFailures } from '../utils/discord-alerts.ts';
 import { ConfigNotConfiguredError } from '../utils/domain-errors.ts';
 import type { AppLogger } from '../utils/logger.ts';
+import { getTmpDirPath, isInsideTmpPath } from '../utils/path.ts';
 import type { YoutubeUploadJob, YoutubeUploadResult } from './jobs/types.ts';
 import { getJobContext } from './utils/job-context.ts';
 import { wrapWorkerProcessor } from './utils/worker-wrapper.ts';
@@ -216,8 +217,13 @@ const youtubeProcessor = wrapWorkerProcessor<YoutubeUploadJob, YoutubeProcessorC
     errorMeta,
     errorAlert,
     finally: async (ctx, _job, outcome) => {
-      if (outcome.failed && !outcome.willRetry) {
-        await reapWorkDir(ctx.workDir, ctx.log);
+      if (outcome.failed && !outcome.willRetry && !outcome.diskFull) {
+        // Uploads reading straight from storage have no workDir; their trims/splits were
+        // written to the VOD's tmp dir as scratch, so clear that instead.
+        const scratch =
+          ctx.workDir ??
+          (isInsideTmpPath(ctx.filePath) ? undefined : getTmpDirPath({ tenantId: ctx.tenantId, vodId: ctx.vodId }));
+        await reapWorkDir(scratch, ctx.log);
       }
     },
   }

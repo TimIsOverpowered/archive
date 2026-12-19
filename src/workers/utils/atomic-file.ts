@@ -89,3 +89,48 @@ export async function atomicCopyFile(source: string, dest: string, options: Atom
 
   log.debug({ source, dest, size: sourceSize }, 'File copied atomically');
 }
+
+/**
+ * Moves `source` to `dest`. When both are on the same filesystem this is a single
+ * rename: instant, and it never needs a second copy's worth of free space. Across
+ * filesystems it falls back to atomicCopyFile and leaves the source for the caller
+ * to delete. Returns true when the source was moved (no longer exists).
+ *
+ * Idempotent for retries: if the source is already gone but `dest` exists, a
+ * previous attempt already moved it.
+ */
+export async function moveOrCopyFile(source: string, dest: string, options: AtomicCopyFileOptions): Promise<boolean> {
+  const { log, onProgress } = options;
+  await fsPromises.mkdir(path.dirname(dest), { recursive: true });
+
+  let sourceStat: fs.Stats;
+  try {
+    sourceStat = await fsPromises.stat(source);
+  } catch (err) {
+    const destExists = await fsPromises
+      .stat(dest)
+      .then(() => true)
+      .catch(() => false);
+    if (destExists) {
+      log.info({ source, dest }, 'Source already moved to destination by a previous attempt');
+      return true;
+    }
+    throw err;
+  }
+
+  const destDirStat = await fsPromises.stat(path.dirname(dest));
+  if (sourceStat.dev === destDirStat.dev) {
+    try {
+      await atomicReplaceFile(source, dest);
+      onProgress?.(sourceStat.size, sourceStat.size);
+      log.debug({ source, dest, size: sourceStat.size }, 'File moved with rename (same filesystem)');
+      return true;
+    } catch (err) {
+      // EXDEV can still happen with bind mounts / overlay filesystems; fall back to copy.
+      log.debug({ source, dest, error: extractErrorDetails(err).message }, 'Rename failed, falling back to copy');
+    }
+  }
+
+  await atomicCopyFile(source, dest, options);
+  return false;
+}

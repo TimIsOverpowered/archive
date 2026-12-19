@@ -120,3 +120,84 @@ describe('reapWorkDir', () => {
     await assert.doesNotReject(reapWorkDir(path.join(os.tmpdir(), 'does-not-exist-xyz'), makeLog()));
   });
 });
+
+describe('wrapWorkerProcessor disk-full handling', () => {
+  function makeDelayableJob() {
+    const moveToDelayedCalls: Array<{ ts: number; token: string }> = [];
+    const job = {
+      id: 'job-disk',
+      queueName: 'vod_live',
+      opts: { attempts: 3 },
+      attemptsMade: 2,
+      moveToDelayed: async (ts: number, token: string) => {
+        moveToDelayedCalls.push({ ts, token });
+      },
+    };
+    return { job, moveToDelayedCalls };
+  }
+
+  function makeProcessor(error: unknown, onOutcome: (o: WorkerOutcome) => void) {
+    return wrapWorkerProcessor(
+      async () => ({ log: makeLog() }),
+      async () => {
+        throw error;
+      },
+      {
+        errorMeta: () => ({}),
+        errorAlert: async () => {
+          throw new Error('errorAlert must not run for disk-full delays');
+        },
+        finally: async (_ctx, _job, outcome) => onOutcome(outcome),
+      }
+    );
+  }
+
+  it('moves an ENOSPC failure back to delayed without using an attempt and flags diskFull', async () => {
+    const { job, moveToDelayedCalls } = makeDelayableJob();
+    let outcome: WorkerOutcome | undefined;
+    const enospc = Object.assign(new Error('write failed'), { code: 'ENOSPC' });
+    const processor = makeProcessor(enospc, (o) => {
+      outcome = o;
+    });
+
+    await assert.rejects(
+      () => processor(job as any, 'token-1'),
+      (err: Error) => err.name === 'DelayedError'
+    );
+    assert.equal(moveToDelayedCalls.length, 1);
+    assert.equal(moveToDelayedCalls[0]?.token, 'token-1');
+    assert.ok(outcome);
+    assert.equal(outcome.diskFull, true);
+  });
+
+  it('detects "No space left on device" in an ffmpeg error message', async () => {
+    const { job, moveToDelayedCalls } = makeDelayableJob();
+    const processor = makeProcessor(new Error('FFmpeg exited with code 1: No space left on device'), () => {});
+    await assert.rejects(() => processor(job as any, 'token-1'));
+    assert.equal(moveToDelayedCalls.length, 1);
+  });
+
+  it('treats a hard-aborted disk-full job as a normal failure', async () => {
+    const { job, moveToDelayedCalls } = makeDelayableJob();
+    let outcome: WorkerOutcome | undefined;
+    const controller = new AbortController();
+    controller.abort('abort');
+    const enospc = Object.assign(new Error('write failed'), { code: 'ENOSPC' });
+    const processor = wrapWorkerProcessor(
+      async () => ({ log: makeLog() }),
+      async () => {
+        throw enospc;
+      },
+      {
+        errorMeta: () => ({}),
+        errorAlert: async () => {},
+        finally: async (_ctx, _job, o) => {
+          outcome = o;
+        },
+      }
+    );
+    await assert.rejects(() => processor(job as any, 'token-1', controller.signal), /write failed/);
+    assert.equal(moveToDelayedCalls.length, 0);
+    assert.equal(outcome?.diskFull, false);
+  });
+});

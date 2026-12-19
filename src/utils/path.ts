@@ -31,6 +31,39 @@ export async function deleteFileIfExists(filePath: string): Promise<void> {
   }
 }
 
+/**
+ * True when `filePath` is inside TMP_PATH (the local SSD work area).
+ */
+export function isInsideTmpPath(filePath: string): boolean {
+  const tmpPath = getTmpPath();
+  if (tmpPath == null) return false;
+  const rel = path.relative(path.resolve(tmpPath), path.resolve(filePath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+/**
+ * Deletes a scratch file, but only if it lives inside TMP_PATH. Uploads can now
+ * read straight from storage, so code that "cleans up the input after upload"
+ * must never be able to delete an archived file.
+ */
+export async function deleteTmpFileIfExists(filePath: string): Promise<void> {
+  if (!isInsideTmpPath(filePath)) {
+    log.debug({ filePath: sanitizePathForLog(filePath) }, 'Not deleting file outside TMP_PATH');
+    return;
+  }
+  await deleteFileIfExists(filePath);
+}
+
+/**
+ * Where ffmpeg should write derived files (trims, splits) for `sourcePath`:
+ * next to the source when it is already on the SSD, otherwise the VOD's tmp dir,
+ * so a source on slow network storage never gets outputs written beside it.
+ */
+export function getScratchDir(options: VodPathOptions & { sourcePath: string }): string {
+  if (isInsideTmpPath(options.sourcePath)) return path.dirname(options.sourcePath);
+  return getTmpDirPath(options);
+}
+
 export interface VodPathOptions {
   tenantId: string;
   vodId: string;

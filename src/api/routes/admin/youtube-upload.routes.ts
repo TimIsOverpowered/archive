@@ -104,6 +104,7 @@ export default function youtubeUploadRoutes(fastify: FastifyInstance, _options: 
         downloadMethod,
         log,
         skipFinalize: true,
+        readMp4FromStorage: true,
       });
 
       // Queue Youtube upload

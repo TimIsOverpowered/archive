@@ -31,6 +31,12 @@ export interface EnsureVodDownloadOptions {
   downloadMethod?: DownloadMethod | undefined;
   log: AppLogger;
   skipFinalize?: boolean;
+  /**
+   * Read-only consumers (YouTube/game uploads) can read an MP4 that is already in
+   * storage directly instead of copying it to TMP_PATH first. Their trims/splits
+   * still go to tmp scratch. Leave unset for consumers that modify the file (DMCA).
+   */
+  readMp4FromStorage?: boolean;
 }
 
 export interface EnsureVodDownloadResponse {
@@ -59,7 +65,16 @@ type DownloadCheckResult =
  * @throws Error if download fails or configuration is missing
  */
 export async function ensureVodDownload(options: EnsureVodDownloadOptions): Promise<EnsureVodDownloadResponse> {
-  const { ctx, dbId, vodId, type, downloadMethod = DOWNLOAD_METHODS.HLS, log, skipFinalize } = options;
+  const {
+    ctx,
+    dbId,
+    vodId,
+    type,
+    downloadMethod = DOWNLOAD_METHODS.HLS,
+    log,
+    skipFinalize,
+    readMp4FromStorage,
+  } = options;
   const { tenantId, platform, db } = ctx;
 
   const platformConfig = requirePlatformConfig(ctx.config, platform);
@@ -117,6 +132,12 @@ export async function ensureVodDownload(options: EnsureVodDownloadOptions): Prom
   if (result.source === 'tmp') {
     log.debug({ path: tmpFilePath }, 'VOD already exists in tmpPath');
     return { filePath: tmpFilePath, jobId: null, workDir: getTmpDirPath({ tenantId, vodId }) };
+  }
+
+  // Upload-only consumers read the archived MP4 in place: no full copy onto the SSD.
+  if (result.source === 'mp4' && readMp4FromStorage === true) {
+    log.info({ vodId }, 'Using archived MP4 directly from storage (no tmp copy)');
+    return { filePath, jobId: null, copiedFromStorage: true };
   }
 
   // Copy MP4 from storage to tmpPath

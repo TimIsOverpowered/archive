@@ -58,6 +58,12 @@ const BaseConfigSchema = z.object({
   /** Base path for temporary processing files (local SSD), normalized to absolute */
   TMP_PATH: z.string().min(1, 'TMP_PATH is required').transform(normalizePathForSchema),
 
+  /** Below this much free space on TMP_PATH (GB), new disk-heavy jobs (standard VODs, DMCA, copies, backfill) stop starting. */
+  TMP_LOW_FREE_GB: z.coerce.number().nonnegative().default(50),
+
+  /** Below this much free space on TMP_PATH (GB), live downloads pause writing and new live jobs stop starting. */
+  TMP_CRITICAL_FREE_GB: z.coerce.number().nonnegative().default(10),
+
   /** Base path for storing VOD files, normalized to absolute */
   VOD_PATH: z.string().min(1, 'VOD_PATH is required').transform(normalizePathForSchema),
 
@@ -190,6 +196,12 @@ export function resetEnvConfig(): void {
 }
 
 // --- Storage path accessors ---
+
+export function getTmpThresholds(): { lowFreeBytes: number; criticalFreeBytes: number } {
+  const cfg = getBaseConfig();
+  const gb = 1024 ** 3;
+  return { lowFreeBytes: cfg.TMP_LOW_FREE_GB * gb, criticalFreeBytes: cfg.TMP_CRITICAL_FREE_GB * gb };
+}
 
 export function getTmpPath(): string | undefined {
   return getBaseConfig().TMP_PATH;

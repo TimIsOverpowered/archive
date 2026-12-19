@@ -76,8 +76,20 @@ export const backfillJobOptions: JobOpts = {
   removeOnFail: { count: Jobs.FINISHED_JOB_RETENTION_COUNT },
 };
 
+/**
+ * Retry/backoff options for queues that previously kept finished jobs forever.
+ * Finished jobs are now kept for a bounded count/age, so the admin jobs page can
+ * still show recent completed/failed jobs without Redis growing without limit.
+ * (enqueueJobWithLogging already removes a finished job before re-adding its id.)
+ */
 function exponentialBackoff(delay: number, attempts: number): JobOpts {
-  return { attempts, backoff: { type: 'exponential' as const, delay } };
+  const keep = { count: Jobs.ADMIN_VISIBLE_RETENTION_COUNT, age: Jobs.ADMIN_VISIBLE_RETENTION_AGE_S };
+  return {
+    attempts,
+    backoff: { type: 'exponential' as const, delay },
+    removeOnComplete: keep,
+    removeOnFail: keep,
+  };
 }
 
 /**
@@ -186,6 +198,41 @@ export function getFileCopyQueue(): Queue<CopyFileJob, CopyFileResult, string> {
 
 export function getBackfillQueue(): Queue<BackfillJob, BackfillResult, string> {
   return getQueue(QUEUE_NAMES.BACKFILL, backfillJobOptions);
+}
+
+const QUEUE_GETTERS: Record<WorkerName, () => Queue<unknown, unknown, string>> = {
+  [QUEUE_NAMES.VOD_LIVE]: getLiveDownloadQueue as () => Queue<unknown, unknown, string>,
+  // vod_standard itself has no worker (per-tenant queues do); kept so the map is total.
+  [QUEUE_NAMES.VOD_STANDARD]: () => getQueue(QUEUE_NAMES.VOD_STANDARD, standardVodJobOptions),
+  [QUEUE_NAMES.CHAT_DOWNLOAD_TWITCH]: getTwitchChatDownloadQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.CHAT_DOWNLOAD_KICK]: getKickChatDownloadQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.YOUTUBE_UPLOAD]: getYoutubeUploadQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.VOD_FINALIZE_FILE]: getVodFinalizeFileQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.DMCA_PROCESSING]: getDmcaProcessingQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.MONITOR]: getMonitorQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.FILE_COPY]: getFileCopyQueue as () => Queue<unknown, unknown, string>,
+  [QUEUE_NAMES.BACKFILL]: getBackfillQueue as () => Queue<unknown, unknown, string>,
+};
+
+/**
+ * Returns the queue for a name through its typed getter, so the shared registry
+ * caches it with the right default job options. Per-tenant standard VOD queues
+ * (`vod_standard_<tenantId>`) are supported. Returns null for unknown names.
+ */
+export function getQueueByName(name: string): Queue<unknown, unknown, string> | null {
+  if (name.startsWith(VOD_STANDARD_QUEUE_PREFIX)) {
+    const tenantId = name.slice(VOD_STANDARD_QUEUE_PREFIX.length);
+    if (tenantId === '') return null;
+    return getTenantStandardVodQueue(tenantId) as unknown as Queue<unknown, unknown, string>;
+  }
+  const getter = QUEUE_GETTERS[name as WorkerName] as (() => Queue<unknown, unknown, string>) | undefined;
+  return getter != null ? getter() : null;
+}
+
+/** Every queue that has workers: the fixed queues plus one standard VOD queue per tenant. */
+export function listQueueNames(tenantIds: string[]): string[] {
+  const fixed = Object.values(QUEUE_NAMES).filter((n) => n !== QUEUE_NAMES.VOD_STANDARD);
+  return [...fixed, ...tenantIds.map((id) => getStandardVodQueueName(id))];
 }
 
 export async function closeQueues(): Promise<void> {

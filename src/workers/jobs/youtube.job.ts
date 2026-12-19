@@ -1,3 +1,5 @@
+import type { FlowJob } from 'bullmq';
+import { getVodPath } from '../../config/env.ts';
 import { getPlatformConfig } from '../../config/types.ts';
 import { Jobs } from '../../constants.ts';
 import { findVodById } from '../../db/queries/vods.ts';
@@ -5,7 +7,7 @@ import { withDbRetry } from '../../db/streamer-client.ts';
 import type { SelectableChapters, SelectableGames } from '../../db/streamer-types.ts';
 import type { TenantContext } from '../../types/context.ts';
 import type { Platform, SourceType, UploadMode } from '../../types/platforms.ts';
-import { UPLOAD_MODES } from '../../types/platforms.ts';
+import { SOURCE_TYPES, UPLOAD_MODES } from '../../types/platforms.ts';
 import {
   ConfigNotConfiguredError,
   PlatformNotMainSourceError,
@@ -14,6 +16,7 @@ import {
 } from '../../utils/domain-errors.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import { childLogger } from '../../utils/logger.ts';
+import { getVodFilePath, isInsideTmpPath } from '../../utils/path.ts';
 import {
   defaultJobOptions,
   getFileCopyQueue,
@@ -628,7 +631,7 @@ function buildSequentialGameChain(
   gameJobs: YoutubeGameUploadJob[],
   gameJobIds: string[],
   queueName: string,
-  baseChildren: Array<{ name: string; queueName: string; opts: { jobId: string } }>,
+  baseChildren: Array<SequentialFlowChild | { name: string; queueName: string; opts: { jobId: string } }>,
   workDir?: string
 ): SequentialFlowChild | null {
   if (gameJobs.length === 0) return null;
@@ -698,11 +701,136 @@ function buildCopyChildren(
 }
 
 /**
+ * Decides whether uploads should run *after* finalize, reading the MP4 from storage.
+ *
+ * This keeps the local SSD (TMP_PATH) free: the work dir is moved to storage as soon
+ * as the download/conversion is done, instead of sitting there until every YouTube
+ * upload in the queue has finished. Only possible when the MP4 is going to storage
+ * anyway (saveMP4) and the file is currently a fresh tmp download. LIVE recordings
+ * (LIVE_PATH), DMCA output and files already in storage keep the original order.
+ */
+function shouldFinalizeBeforeUpload(options: QueueYoutubeUploadsOptions): boolean {
+  const { ctx, type, filePath, downloadJobId, copyJobId, copiedFromStorage, dmcaProcessed } = options;
+  if (type !== SOURCE_TYPES.VOD) return false;
+  if (ctx.config.settings.saveMP4 !== true) return false;
+  if (getVodPath() == null) return false;
+  if (copiedFromStorage === true || copyJobId != null || dmcaProcessed === true) return false;
+  if (downloadJobId != null) return true;
+  return filePath != null && isInsideTmpPath(filePath);
+}
+
+/**
+ * Finalize-first flow. BullMQ runs children before parents, so the chain is:
+ *   [download] -> finalize (moves MP4/HLS to storage, deletes tmp) -> game_0 -> ... -> game_N -> vod_upload
+ * Uploads read the archived file from VOD_PATH and write any trims/splits to tmp scratch.
+ * If finalize fails, uploads stay waiting (nothing uploads from a missing file); retrying
+ * finalize from the admin jobs API releases them.
+ */
+async function queueUploadsAfterFinalize(options: QueueYoutubeUploadsOptions): Promise<YoutubeUploadJobResult> {
+  const {
+    ctx,
+    dbId,
+    vodId,
+    filePath,
+    platform,
+    uploadMode = UPLOAD_MODES.ALL,
+    downloadJobId,
+    type,
+    workDir,
+    streamId,
+  } = options;
+  const { config } = ctx;
+  const result: YoutubeUploadJobResult = { vodJobId: null, gameJobIds: [] };
+
+  const uploadEnabled = config.youtube?.upload === true;
+  const vodUploadEnabled = uploadEnabled && (options.forceUpload === true || config.youtube?.vodUpload === true);
+  const gameUploadEnabled = config.youtube?.perGameUpload === true;
+
+  // Same rules as the original branches below: ALL uploads games and/or VOD per config,
+  // GAMES only games, VOD only the VOD.
+  const doGames = gameUploadEnabled && (uploadMode === UPLOAD_MODES.ALL || uploadMode === UPLOAD_MODES.GAMES);
+  const uploadVod = vodUploadEnabled && (uploadMode === UPLOAD_MODES.ALL || uploadMode === UPLOAD_MODES.VOD);
+
+  // Nothing to upload: callers without a download chain (e.g. the live worker) enqueue
+  // their own finalize. With a download chain, nobody else will, so queue finalize alone.
+  if (!doGames && !uploadVod && downloadJobId == null) return result;
+
+  const youtubeQueue = getYoutubeUploadQueue();
+  const finalizeQueue = getVodFinalizeFileQueue();
+  const storagePath = getVodFilePath({ tenantId: ctx.tenantId, vodId });
+  const timestamp = Date.now();
+
+  try {
+    const baseChildren = buildCopyChildren(ctx.tenantId, downloadJobId, undefined);
+    const finalizeNode: SequentialFlowChild = {
+      name: 'vod_finalize_file',
+      queueName: finalizeQueue.name,
+      data: createFinalizeData(ctx, dbId, vodId, type, filePath, platform, {
+        workDir,
+        saveHLS: config.settings.saveHLS ?? false,
+        streamId,
+      }),
+      opts: {
+        jobId: `${Jobs.FINALIZE_JOB_PREFIX}${vodId}_1_${timestamp}`,
+        ...defaultJobOptions,
+        failParentOnFailure: false,
+      },
+      ...(baseChildren.length > 0 && { children: baseChildren }),
+    };
+
+    let head: SequentialFlowChild = finalizeNode;
+
+    if (doGames) {
+      // No workDir on upload jobs: they must not reap tmp (finalize already cleaned it).
+      const gameJobs = await createGameUploadJobsForVod(ctx, dbId, vodId, storagePath, platform, undefined, type);
+      const gameJobIds = gameJobs.map((job) => `youtube_${vodId}_game_${job.chapterId}_${job.chapterStart}`);
+      const chainHead = buildSequentialGameChain(gameJobs, gameJobIds, youtubeQueue.name, [finalizeNode], undefined);
+      if (chainHead != null) head = chainHead;
+      result.gameJobIds = gameJobIds;
+    }
+
+    if (uploadVod) {
+      head = {
+        name: 'youtube_upload',
+        queueName: youtubeQueue.name,
+        data: createVodUploadData(ctx, dbId, vodId, type, storagePath, {
+          dmcaProcessed: options.dmcaProcessed,
+          streamId,
+        }),
+        opts: { jobId: `youtube_${vodId}_vod_1_${timestamp}`, ...defaultJobOptions },
+        children: [head],
+      };
+    } else {
+      // The top of a flow has no parent to "fail".
+      const { failParentOnFailure: _ignored, ...topOpts } = head.opts;
+      head = { ...head, opts: topOpts };
+    }
+
+    // SequentialFlowChild is this module's structural copy of BullMQ's FlowJob (as used by the
+    // existing chains); its removeOn* typing is looser than KeepJobs, hence the cast.
+    const flow = await getFlowProducer().add(head as unknown as FlowJob);
+    result.vodJobId = flow.job.id ?? null;
+    log.info(
+      { vodId, chained: downloadJobId != null, uploadVod, gameJobsCount: result.gameJobIds.length },
+      'Queued finalize-first pipeline: storage first, then YouTube uploads read from storage'
+    );
+  } catch (error) {
+    log.warn({ ...extractErrorDetails(error), vodId }, 'Failed to queue finalize-first upload pipeline');
+  }
+
+  return result;
+}
+
+/**
  * Queues YouTube VOD and/or game uploads based on configuration and upload mode.
  * @param options - Queue options including context, file path, and upload mode
  * @returns Promise that resolves when all applicable uploads are queued
  */
 export async function queueYoutubeUploads(options: QueueYoutubeUploadsOptions): Promise<YoutubeUploadJobResult> {
+  if (shouldFinalizeBeforeUpload(options)) {
+    return queueUploadsAfterFinalize(options);
+  }
+
   const {
     ctx,
     dbId,

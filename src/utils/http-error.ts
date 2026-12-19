@@ -43,3 +43,8 @@ export function forbidden(message: string): never {
 export function internalServerError(message: string): never {
   throw new HttpError(500, message, 'INTERNAL_SERVER_ERROR');
 }
+
+/** Throws a 409 Conflict HttpError. */
+export function conflict(message: string): never {
+  throw new HttpError(409, message, 'CONFLICT');
+}

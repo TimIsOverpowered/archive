@@ -4,6 +4,26 @@ export function sleep(ms: number): Promise<void> {
 }
 
 /** Apply jitter to a base delay. Returns baseMs ± (range * 100)%. */
+/**
+ * Like sleep(), but resolves early when `signal` aborts. Never rejects, so callers
+ * check `signal.aborted` afterwards and decide what to do.
+ */
+export function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal == null) return sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export function jitter(baseMs: number, range = 0.4): number {
   const variation = baseMs * range;
   return baseMs - variation + Math.random() * (variation * 2);

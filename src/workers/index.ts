@@ -2,6 +2,7 @@ import 'dotenv/config';
 import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { type ConnectionOptions, Queue } from 'bullmq';
+import type { Redis } from 'ioredis';
 import { getLivePath, getTmpPath, getVodPath, loadWorkersConfig } from '../config/env.ts';
 import { configService } from '../config/tenant-config.ts';
 import type { TenantConfigSubscriber } from '../config/tenant-config-subscriber.ts';
@@ -17,6 +18,8 @@ import { getLogger, setLoggerConfig } from '../utils/logger.ts';
 import { registerProcessErrorHandlers } from '../utils/process-handlers.ts';
 import { registerShutdownHandlers as registerShutdown } from '../utils/shutdown.ts';
 import { waitForWorkersReady, workerRegistry } from './create-worker.ts';
+import { startDiskGuard, stopDiskGuard } from './disk-guard.ts';
+import { registerJobControlSubscriber } from './job-control.ts';
 import { startMonitorService, stopMonitorService } from './monitor/index.ts';
 import { closeQueues, QUEUE_NAMES, VOD_STANDARD_QUEUE_PREFIX } from './queues/queue.ts';
 import { closeWorkersRedis, getRedisInstance, initWorkersRedis, waitForRedisReady } from './redis.ts';
@@ -27,6 +30,7 @@ interface AppContext {
   workerConfig: ReturnType<typeof loadWorkersConfig>;
   configs: Awaited<ReturnType<typeof configService.loadAll>>;
   tenantConfigSubscriber: TenantConfigSubscriber;
+  jobControlSubscriber?: Redis;
 }
 
 registerProcessErrorHandlers();
@@ -219,6 +223,11 @@ async function initBackgroundServices(ctx: AppContext) {
 
   await startMonitorService();
   getLogger().info({ component: 'monitor' }, 'Monitor service started');
+
+  // Pauses disk-heavy workers when TMP_PATH runs low and removes orphaned work dirs.
+  startDiskGuard();
+  // Lets the admin API cancel/stop active jobs running in this process.
+  ctx.jobControlSubscriber = registerJobControlSubscriber();
 }
 
 function registerShutdownHandlers(ctx: AppContext) {
@@ -228,7 +237,18 @@ function registerShutdownHandlers(ctx: AppContext) {
         name: 'monitor',
         close: () => {
           stopMonitorService();
+          stopDiskGuard();
           return Promise.resolve();
+        },
+      },
+      {
+        name: 'job-control-subscriber',
+        close: async () => {
+          try {
+            await ctx.jobControlSubscriber?.quit();
+          } catch {
+            /* subscriber already closed */
+          }
         },
       },
       {

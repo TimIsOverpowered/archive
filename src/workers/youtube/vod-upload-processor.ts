@@ -11,7 +11,7 @@ import { VodNotFoundError } from '../../utils/domain-errors.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import { toHHMMSS } from '../../utils/formatting.ts';
 import type { AppLogger } from '../../utils/logger.ts';
-import { deleteFileIfExists } from '../../utils/path.ts';
+import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
 import { getMetadata, splitVideo } from '../utils/ffmpeg.ts';
 import { buildYoutubeMetadata } from './metadata-builder.ts';
@@ -166,7 +166,8 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
     },
     (cmd) => {
       splitFfmpegCmd = cmd;
-    }
+    },
+    getScratchDir({ tenantId, vodId, sourcePath: filePath })
   );
 
   const uploadedVideos: Array<{ id: string; part: number; duration: number; thumbnailUrl: string }> = [];
@@ -228,7 +229,7 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
     );
 
     uploadedVideos.push({ id: result.videoId, part: i + 1, duration: partDuration, thumbnailUrl: result.thumbnailUrl });
-    await deleteFileIfExists(partPath);
+    await deleteTmpFileIfExists(partPath);
   }
 
   safeUpdateAlert(
@@ -336,7 +337,8 @@ async function processSingleVodUpload(ctx: SingleVodUploadContext): Promise<VodU
   const uploadedVideos = [{ id: result.videoId, part: uploadPart, duration, thumbnailUrl: result.thumbnailUrl }];
 
   if (!config.settings.saveMP4 || dmcaProcessed === true) {
-    await deleteFileIfExists(filePath);
+    // Only ever removes a tmp copy; an upload reading straight from storage keeps the archive.
+    await deleteTmpFileIfExists(filePath);
   }
 
   return { uploadedVideos, needsPartLinking: false };

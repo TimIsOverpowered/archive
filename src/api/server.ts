@@ -16,7 +16,12 @@ import createTenantLoggerMiddleware, { exitTenantContext } from './middleware/te
 import configPlugin from './plugins/config.plugin.ts';
 import redisPlugin from './plugins/redis.plugin.ts';
 import { errorResponse } from './response.ts';
-import { default as adminRoutes, tenantsRoutes as adminTenantsRoutes, authRoutes } from './routes/admin/index.ts';
+import {
+  default as adminRoutes,
+  tenantsRoutes as adminTenantsRoutes,
+  authRoutes,
+  jobsRoutes as jobsAdminRoutes,
+} from './routes/admin/index.ts';
 import allTenantsVodsRoutes from './routes/all-tenants-vods.ts';
 import badgesRoutes from './routes/badges.ts';
 import chaptersRoutes from './routes/chapters.ts';
@@ -167,6 +172,7 @@ export async function buildServer(config: ApiConfig) {
     async (instance) => {
       await instance.register(authRoutes, { prefix: '' });
       await instance.register(adminTenantsRoutes, { prefix: '' });
+      await instance.register(jobsAdminRoutes, { prefix: '' });
     },
     { prefix: '/api/v1' }
   );

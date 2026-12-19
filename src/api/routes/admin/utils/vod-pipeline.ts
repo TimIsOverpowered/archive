@@ -49,7 +49,11 @@ export async function processVodDownloadAndUpload(
     type: opts.type,
     downloadMethod: opts.downloadMethod,
     log,
-    ...(opts.skipFinalize !== undefined && { skipFinalize: opts.skipFinalize }),
+    // This pipeline only uploads, so an archived MP4 can be read in place.
+    readMp4FromStorage: true,
+    // When uploads are enabled, the upload flow below owns finalization; a second
+    // finalize queued by the download itself would race it.
+    skipFinalize: opts.skipFinalize ?? ctx.config.youtube?.upload === true,
   });
 
   if (platform === PLATFORMS.TWITCH) {

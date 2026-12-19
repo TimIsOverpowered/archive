@@ -8,7 +8,7 @@ import { createProgressBar, initRichAlert } from '../utils/discord-alerts.ts';
 import { ConfigNotConfiguredError, FileNotFound } from '../utils/domain-errors.ts';
 import { extractErrorDetails } from '../utils/error.ts';
 import { toHHMMSS } from '../utils/formatting.ts';
-import { fileExists, getTmpDirPath } from '../utils/path.ts';
+import { fileExists, getScratchDir, getTmpDirPath } from '../utils/path.ts';
 import type { DMCAClaim } from './dmca/dmca.ts';
 import {
   type BlackoutSection,
@@ -216,7 +216,8 @@ export async function trimDmcaVideo(ctx: DmcaProcessorContext): Promise<void> {
       },
       (cmd) => {
         dmcaTrimFfmpegCmd = cmd;
-      }
+      },
+      getScratchDir({ tenantId: ctx.tenantId, vodId: ctx.vodId, sourcePath: ctx.filePath })
     );
 
     if (ctx.processedPath !== ctx.filePath) ctx.tempFiles.push(ctx.processedPath);
@@ -273,7 +274,8 @@ export async function trimDmcaVideo(ctx: DmcaProcessorContext): Promise<void> {
       },
       (cmd) => {
         dmcaGameTrimFfmpegCmd = cmd;
-      }
+      },
+      getScratchDir({ tenantId: ctx.tenantId, vodId: ctx.vodId, sourcePath: ctx.processedPath })
     );
 
     if (ctx.processedPath !== ctx.filePath) ctx.tempFiles.push(ctx.processedPath);

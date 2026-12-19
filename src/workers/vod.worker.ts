@@ -30,7 +30,7 @@ const vodProcessor = wrapWorkerProcessor<StandardVodJob, VodProcessorContext, St
     errorMeta,
     errorAlert,
     finally: async (ctx, _job, outcome) => {
-      if (outcome.failed && !outcome.willRetry) {
+      if (outcome.failed && !outcome.willRetry && !outcome.diskFull) {
         await reapWorkDir(getTmpDirPath({ tenantId: ctx.tenantId, vodId: ctx.vodId }), ctx.log);
       }
     },

@@ -117,9 +117,13 @@ const finalizeProcessor = wrapWorkerProcessor<VodFinalizeFileJob, FinalizeProces
     let messageId: string | null = null;
 
     if (doMp4 && isAlertsEnabled()) {
-      const stat = await fsPromises.stat(ctx.filePath);
+      // The MP4 may already have been moved to storage by an earlier attempt (rename fast path).
+      const size = await fsPromises
+        .stat(ctx.filePath)
+        .then((st) => st.size)
+        .catch(() => 0);
       messageId = await initRichAlert(
-        alerts.init(ctx.vodId, ctx.platform, ctx.type, ctx.filePath, destPath, stat.size, doMp4, doHls)
+        alerts.init(ctx.vodId, ctx.platform, ctx.type, ctx.filePath, destPath, size, doMp4, doHls)
       );
     } else if (!doMp4 && isAlertsEnabled()) {
       messageId = await initRichAlert(
@@ -267,8 +271,19 @@ const finalizeProcessor = wrapWorkerProcessor<VodFinalizeFileJob, FinalizeProces
       return Promise.resolve();
     },
     finally: async (ctx, _job, outcome) => {
-      if (outcome.failed && !outcome.willRetry) {
-        await reapWorkDir(ctx.workDir, ctx.log);
+      if (outcome.failed && !outcome.willRetry && !outcome.diskFull) {
+        // When this job was supposed to write MP4/HLS to storage, the work dir may hold
+        // the only copy (uploads now run after finalize). Keep it so the job can be
+        // retried from the admin jobs API; the janitor keeps it while the failed job exists.
+        const mustPersist = !ctx.copiedFromStorage && (ctx.saveMP4 || ctx.saveHLS);
+        if (mustPersist) {
+          ctx.log.error(
+            { vodId: ctx.vodId, workDir: ctx.workDir },
+            'Finalize failed permanently - keeping tmp files for a manual retry'
+          );
+        } else {
+          await reapWorkDir(ctx.workDir, ctx.log);
+        }
       }
     },
   }

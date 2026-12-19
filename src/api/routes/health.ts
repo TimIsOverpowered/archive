@@ -14,6 +14,7 @@ import { getRedisInstance } from '../../workers/redis.ts';
 import type { AllJobData } from '../../workers/worker-definitions.ts';
 import healthCheckMiddleware from '../middleware/health-check.ts';
 import { ok } from '../response.ts';
+import { getTmpDiskUsage } from '../../utils/disk-space.ts';
 
 /** Options for registering the health routes plugin. */
 interface HealthRouteOptions {
@@ -103,9 +104,12 @@ export default function healthRoutes(fastify: FastifyInstance, _options: HealthR
       };
 
       const workerQueues = await getQueueMetrics();
+      const tmpDisk = await getTmpDiskUsage()
+        .then((u) => ({ pressure: u.pressure, freeBytes: u.freeBytes, usedPercent: u.usedPercent }))
+        .catch(() => ({ pressure: 'unknown' as const, freeBytes: -1, usedPercent: -1 }));
 
       const response = ok({
-        status: redisStatus === 'error' ? 'degraded' : 'ok',
+        status: redisStatus === 'error' || tmpDisk.pressure === 'critical' ? 'degraded' : 'ok',
         uptime: process.uptime(),
         redis: {
           status: redisStatus,
@@ -119,6 +123,7 @@ export default function healthRoutes(fastify: FastifyInstance, _options: HealthR
         flaresolverr: flaresolverrHealth,
         cache: defaultCacheContext.getMetrics(),
         workerQueues,
+        tmpDisk,
       });
 
       return response;

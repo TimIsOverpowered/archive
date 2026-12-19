@@ -28,10 +28,13 @@ export interface VodProcessorContext extends BaseWorkerContext {
   downloadMethod: DownloadMethod;
   finalPath: string;
   segmentCount: number | undefined;
+  /** Admin cancel signal. */
+  signal?: AbortSignal | undefined;
 }
 
 export async function buildVodProcessorContext(
-  job: Job<StandardVodJob, unknown, string>
+  job: Job<StandardVodJob, unknown, string>,
+  signal?: AbortSignal
 ): Promise<VodProcessorContext> {
   const {
     dbId,
@@ -73,6 +76,7 @@ export async function buildVodProcessorContext(
     segmentCount: undefined,
     alerts,
     messageId,
+    signal,
   };
 }
 
@@ -133,6 +137,8 @@ export async function runVodDownload(ctx: VodProcessorContext): Promise<void> {
       isLive: false,
       discordMessageId: ctx.messageId ?? undefined,
       streamerName: ctx.streamerName,
+      signal: ctx.signal,
+      pruneSegmentsAfterConvert: ctx.config.settings.saveHLS !== true,
       onProgress: (segmentsDownloaded, totalSegments) => {
         const percent = totalSegments > 0 ? Math.round((segmentsDownloaded / totalSegments) * 100) : 0;
         void ctx.job.updateProgress(percent).catch(() => {});

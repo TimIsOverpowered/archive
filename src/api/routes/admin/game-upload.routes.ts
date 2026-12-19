@@ -73,6 +73,7 @@ export default function gameUploadRoutes(fastify: FastifyInstance, _options: Rec
           type,
           downloadMethod,
           log,
+          readMp4FromStorage: true,
           skipFinalize: true,
         });
 
@@ -116,6 +117,7 @@ export default function gameUploadRoutes(fastify: FastifyInstance, _options: Rec
           type,
           downloadMethod,
           log,
+          readMp4FromStorage: true,
         });
 
         const gameLike = {

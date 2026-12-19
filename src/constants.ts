@@ -311,4 +311,34 @@ export const Jobs = {
   BACKFILL_JOB_PREFIX: 'backfill_',
   /** Number of most-recent finished jobs retained in standard VOD download queues for post-mortem debugging. */
   FINISHED_JOB_RETENTION_COUNT: 100,
+  /** Finished jobs kept per queue for queues that had no retention limit (admin visibility without unbounded Redis growth). */
+  ADMIN_VISIBLE_RETENTION_COUNT: 500,
+  /** Max age (seconds) of finished jobs kept for admin visibility: 7 days. */
+  ADMIN_VISIBLE_RETENTION_AGE_S: 7 * 24 * 60 * 60,
+  /** Redis pub/sub channel the API uses to ask worker processes to cancel an active job. */
+  CANCEL_CHANNEL: 'jobs:cancel',
+  /** Cancel reason: live jobs stop recording and keep what was captured (convert + continue the pipeline). */
+  CANCEL_REASON_STOP: 'stop',
+  /** Cancel reason: abort the job outright and discard its work dir. */
+  CANCEL_REASON_ABORT: 'abort',
+  /** Max jobs returned per page by the admin jobs API. */
+  ADMIN_LIST_MAX_LIMIT: 200,
+} as const;
+
+// ── Disk / tmp space ─────────────────────────────────────────────────────────
+export const Disk = {
+  /** How often the worker disk guard samples free space on TMP_PATH. */
+  GUARD_INTERVAL_MS: 15_000,
+  /** statfs results are cached this long so hot loops don't hammer the filesystem. */
+  STAT_CACHE_MS: 5_000,
+  /** How long a job sleeps between free-space checks while waiting for space. */
+  WAIT_POLL_MS: 30_000,
+  /** Resume paused workers only once free space is this much above the low threshold (hysteresis). */
+  RESUME_MARGIN_GB: 5,
+  /** Extra free space required on top of the segment size before an HLS -> MP4 conversion starts. */
+  CONVERSION_HEADROOM_FACTOR: 1.05,
+  /** How often the tmp janitor looks for orphaned work dirs. */
+  JANITOR_INTERVAL_MS: 30 * 60_000,
+  /** A work dir untouched for this long and not referenced by any queued/active job is deleted. */
+  ORPHAN_MAX_AGE_HOURS: 24,
 } as const;

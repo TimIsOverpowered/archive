@@ -1,13 +1,21 @@
-import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { UnrecoverableError } from 'bullmq';
 import HLS from 'hls-parser';
-import { Hls } from '../../constants.ts';
+import { Disk, Hls, Jobs } from '../../constants.ts';
 import { isVodLiveById } from '../../db/queries/vods.ts';
 import { getVod, resolveKickSourceUrl, updateChapterDuringDownload } from '../../services/kick/index.ts';
 import type { TenantContext } from '../../types/context.ts';
 import { PLATFORMS, type Platform } from '../../types/platforms.ts';
 import { createAutoLogger } from '../../utils/auto-tenant-logger.ts';
-import { getRetryDelay, sleep } from '../../utils/delay.ts';
+import { getRetryDelay, sleep, sleepWithSignal } from '../../utils/delay.ts';
+import {
+  getDirSizeBytes,
+  getTmpDiskUsage,
+  invalidateDiskUsageCache,
+  isNoSpaceError,
+  waitForDiskSpace,
+} from '../../utils/disk-space.ts';
 import { VodNotFoundError } from '../../utils/domain-errors.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import { HttpError } from '../../utils/http-error.ts';
@@ -41,6 +49,31 @@ export interface HlsDownloadOptions {
   discordMessageId?: string | null | undefined;
   streamerName?: string | undefined;
   onProgress?: ((segmentsDownloaded: number, totalSegments: number) => void) | undefined;
+  /**
+   * Admin cancel signal. For live jobs, reason 'stop' ends recording gracefully
+   * (convert + continue the pipeline with what was captured); any other reason aborts.
+   */
+  signal?: AbortSignal | undefined;
+  /**
+   * Delete the downloaded segments + playlist right after the MP4 is built. Set when
+   * the tenant doesn't keep HLS, so tmp holds one copy of the stream instead of two
+   * while the VOD waits for upload/finalize.
+   */
+  pruneSegmentsAfterConvert?: boolean | undefined;
+}
+
+function isGracefulStop(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && signal.reason === Jobs.CANCEL_REASON_STOP;
+}
+
+function isHardAborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true && !isGracefulStop(signal);
+}
+
+function throwIfAborted(signal: AbortSignal | undefined, vodId: string): void {
+  if (isHardAborted(signal)) {
+    throw new UnrecoverableError(`Job cancelled by admin (vod ${vodId})`);
+  }
 }
 
 export interface HlsDownloadResult {
@@ -56,6 +89,8 @@ interface HlsConvertOptions {
   onConversionProgress?: (percent: number) => void;
   discordMessageId?: string | null;
   onFfmpegStart?: (cmd: string) => void;
+  signal?: AbortSignal | undefined;
+  pruneSegments?: boolean;
 }
 
 interface HlsSegmentFilterResult {
@@ -100,6 +135,7 @@ export async function downloadHlsStream(options: HlsDownloadOptions): Promise<Hl
         platformUserId: options.platformUserId,
         platformUsername: options.platformUsername,
         onProgress,
+        signal: options.signal,
       });
     } else {
       await downloadArchivedVod({
@@ -138,6 +174,8 @@ export async function downloadHlsStream(options: HlsDownloadOptions): Promise<Hl
           hlsFfmpegCmd = cmd;
         },
         discordMessageId: options.discordMessageId ?? null,
+        signal: options.signal,
+        pruneSegments: options.pruneSegmentsAfterConvert === true,
       },
       log
     );
@@ -213,18 +251,72 @@ async function convertAndCleanup(
 
   const isFmp4 = detectFmp4FromPlaylist(m3u8Content);
 
+  // A stream-copy remux writes roughly as many bytes as the segments occupy, so
+  // make sure that much is free first. If the disk is full we wait (the guard is
+  // pausing other work and uploads/finalize are freeing space) rather than fail
+  // and lose hours of recording.
+  const segmentBytes = await getDirSizeBytes(vodDir);
+  const diskWait = {
+    requiredBytes: Math.ceil(segmentBytes * Disk.CONVERSION_HEADROOM_FACTOR),
+    log,
+    signal: options.signal,
+    logContext: { vodId, phase: 'convert', segmentBytes },
+  };
+  await waitForDiskSpace(diskWait);
+
   log.info({ vodId, isFmp4 }, 'Converting HLS to MP4');
-  await convertHlsToMp4(m3u8Path, finalMp4Path, {
-    vodId,
-    isFmp4,
-    ...(options.onConversionProgress && { onProgress: options.onConversionProgress }),
-    ...(options.onFfmpegStart && { onStart: options.onFfmpegStart }),
-  });
+  for (;;) {
+    try {
+      await convertHlsToMp4(m3u8Path, finalMp4Path, {
+        vodId,
+        isFmp4,
+        signal: options.signal,
+        ...(options.onConversionProgress && { onProgress: options.onConversionProgress }),
+        ...(options.onFfmpegStart && { onStart: options.onFfmpegStart }),
+      });
+      break;
+    } catch (error) {
+      // Space can still run out mid-conversion (other jobs writing at the same time).
+      // The partial .part output is already deleted; wait for space and redo it.
+      if (isNoSpaceError(error) && !isHardAborted(options.signal)) {
+        log.warn({ vodId }, 'Disk filled up during HLS -> MP4 conversion - waiting and retrying');
+        invalidateDiskUsageCache();
+        await waitForDiskSpace(diskWait);
+        continue;
+      }
+      throw error;
+    }
+  }
 
   const files = await readdir(vodDir);
   const segmentCount = files.filter((f) => f.endsWith('.mp4') || f.endsWith('.ts')).length;
 
+  if (options.pruneSegments === true) {
+    await pruneHlsArtifacts(vodDir, finalMp4Path, log, vodId);
+  }
+
   return { segmentCount, finalMp4Path };
+}
+
+/**
+ * Removes everything in the work dir except the final MP4 (segments, init
+ * segments, playlist). Only safe when the tenant does not keep HLS output.
+ */
+async function pruneHlsArtifacts(vodDir: string, finalMp4Path: string, log: AppLogger, vodId: string): Promise<void> {
+  const keep = new Set([finalMp4Path]);
+  let removed = 0;
+  for (const name of await readdir(vodDir)) {
+    const fullPath = join(vodDir, name);
+    if (keep.has(fullPath)) continue;
+    try {
+      await rm(fullPath, { recursive: true, force: true });
+      removed++;
+    } catch (err) {
+      log.warn({ vodId, file: name, error: extractErrorDetails(err).message }, 'Failed to prune HLS artifact');
+    }
+  }
+  invalidateDiskUsageCache();
+  log.info({ vodId, removed }, 'Pruned HLS segments from tmp after MP4 conversion (saveHLS disabled)');
 }
 
 export function filterNewSegments(
@@ -287,6 +379,7 @@ interface LivePollingContext {
   platformUserId?: string | undefined;
   platformUsername?: string | undefined;
   onProgress?: ((segmentsDownloaded: number, totalSegments: number) => void) | undefined;
+  signal?: AbortSignal | undefined;
 }
 
 /**
@@ -337,12 +430,53 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
   let mediaTimeSeconds = 0;
   let pendingChapterUpdate: Promise<void> | null = null;
 
+  // After pausing for disk space, do one full catch-up fetch even if the stream
+  // has ended meanwhile: the platform's VOD playlist still lists every segment,
+  // so nothing recorded while we were paused is lost.
+  let catchUpPending = false;
+
+  const waitForSpace = async (reason: string) => {
+    await waitForDiskSpace({
+      // Resume with some margin above the critical threshold so we don't flap.
+      requiredBytes: Disk.RESUME_MARGIN_GB * 1024 ** 3,
+      log,
+      signal: ctx.signal,
+      logContext: { vodId, phase: 'live-download', reason },
+    });
+    catchUpPending = true;
+    noChangePollCount = 0;
+    // A failed batch can leave entries (e.g. fMP4 init segments, which are marked
+    // before download) in the set without the file on disk. Trust the disk.
+    downloadedSegments.clear();
+    for (const f of await readdir(ctx.vodDir)) {
+      if (f.endsWith('.ts') || f.endsWith('.mp4')) downloadedSegments.add(f);
+    }
+  };
+
   let streamEnded = false;
   while (!streamEnded) {
+    if (isGracefulStop(ctx.signal)) {
+      log.info({ vodId }, 'Live recording stopped by admin - finalizing what was captured');
+      break;
+    }
+    throwIfAborted(ctx.signal, vodId);
+
     try {
+      // Critically low on tmp space: stop writing until space comes back instead of
+      // letting segment writes and ffmpeg fail with ENOSPC.
+      const usage = await getTmpDiskUsage();
+      if (usage.pressure === 'critical') {
+        await waitForSpace('critical-threshold');
+        continue;
+      }
+
       // Stop polling as soon as the VOD is no longer marked live (stream ended,
       // or a deleted VOD was marked offline by the monitor/another worker).
-      const stillLive = await isVodLiveById(ctx.ctx.db, ctx.dbId);
+      const stillLive = catchUpPending ? true : await isVodLiveById(ctx.ctx.db, ctx.dbId);
+      if (catchUpPending) {
+        log.info({ vodId }, 'Catch-up poll after disk wait');
+        catchUpPending = false;
+      }
       if (!stillLive) {
         log.info({ vodId }, 'VOD no longer marked live - stopping live polling');
         streamEnded = true;
@@ -462,8 +596,18 @@ async function runLivePollingLoop(ctx: LivePollingContext): Promise<void> {
         }
       );
 
-      await sleep(Hls.POLL_INTERVAL_MS);
+      await sleepWithSignal(Hls.POLL_INTERVAL_MS, ctx.signal);
     } catch (error) {
+      if (error instanceof UnrecoverableError) throw error;
+
+      if (isNoSpaceError(error)) {
+        // Disk filled between our check and the write. Not a platform error: don't
+        // count it toward MAX_CONSECUTIVE_ERRORS, just wait and catch up.
+        log.warn({ vodId }, 'Segment write hit ENOSPC - pausing live download until space frees up');
+        await waitForSpace('enospc');
+        continue;
+      }
+
       if (isVodGoneError(error)) {
         // The VOD no longer exists on the platform — retrying this attempt or
         // re-polling will never succeed. Fail fast so the worker can mark the

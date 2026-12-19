@@ -111,6 +111,17 @@ mock.module('fs/promises', {
     readFile: mockFsReadFile,
     readdir: mockFsReaddir,
     access: mockFsAccess,
+    rm: mock.fn(async () => {}),
+  },
+});
+
+mock.module('../../../src/utils/disk-space.js', {
+  namedExports: {
+    getTmpDiskUsage: async () => ({ pressure: 'ok', freeBytes: Number.MAX_SAFE_INTEGER }),
+    getDirSizeBytes: async () => 0,
+    waitForDiskSpace: async () => {},
+    invalidateDiskUsageCache: () => {},
+    isNoSpaceError: (error: unknown) => (error as { code?: string } | null)?.code === 'ENOSPC',
   },
 });
 
@@ -138,6 +149,7 @@ mock.module('../../../src/utils/impit-wrapper.js', {
 mock.module('../../../src/utils/delay.js', {
   namedExports: {
     sleep: mockSleep,
+    sleepWithSignal: mockSleep,
     getRetryDelay: mockGetRetryDelay,
   },
 });

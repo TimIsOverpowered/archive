@@ -11,7 +11,7 @@ import { createProgressBar, initRichAlert } from '../../utils/discord-alerts.ts'
 import { toHHMMSS } from '../../utils/formatting.ts';
 import dayjs from '../../utils/dayjs.ts';
 import type { AppLogger } from '../../utils/logger.ts';
-import { deleteFileIfExists } from '../../utils/path.ts';
+import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
 import { getMetadata, splitVideo, trimVideo } from '../utils/ffmpeg.ts';
 import { buildYoutubeMetadata, computeGameSegmentPart } from './metadata-builder.ts';
@@ -358,7 +358,8 @@ async function uploadAndUpsertGame(params: GameUploadAndUpsertParams): Promise<{
   await publishVodUpdate(tenantId, dbId);
   await publishGameUpdate(tenantId);
 
-  await deleteFileIfExists(filePath);
+  // filePath is normally the trimmed clip; never delete an archived source.
+  await deleteTmpFileIfExists(filePath);
 
   if (gameRecord == null) throw new Error('Failed to insert game record');
   return { videoId: result.videoId, gameId: String(gameRecord.id) };
@@ -444,7 +445,8 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
       },
       (cmd) => {
         trimFfmpegCmd = cmd;
-      }
+      },
+      getScratchDir({ tenantId: ctx.tenantId, vodId: ctx.vodId, sourcePath: filePath })
     );
 
     safeUpdateAlert(
@@ -489,10 +491,13 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
         trimmedPath,
         0,
         YouTube.MAX_DURATION - 2,
-        `${ctx.vodId}-game-${ctx.chapterGameId ?? 'unknown'}-clamped`
+        `${ctx.vodId}-game-${ctx.chapterGameId ?? 'unknown'}-clamped`,
+        undefined,
+        undefined,
+        getScratchDir({ tenantId: ctx.tenantId, vodId: ctx.vodId, sourcePath: trimmedPath })
       );
 
-      await deleteFileIfExists(trimmedPath);
+      await deleteTmpFileIfExists(trimmedPath);
 
       return await processSingleGameUpload({ ...ctx, displayName: channelName }, clampedPath);
     }
@@ -611,7 +616,8 @@ async function processSplitGameUpload(
     },
     (cmd) => {
       splitGameFfmpegCmd = cmd;
-    }
+    },
+    getScratchDir({ tenantId: ctx.tenantId, vodId, sourcePath: trimmedPath })
   );
 
   const uploadedGameVideos: Array<{ id: string; part: number; startTime: number; endTime: number; gameId: string }> =

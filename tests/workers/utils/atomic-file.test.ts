@@ -1,10 +1,15 @@
 import { strict as assert } from 'node:assert';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import type { AppLogger } from '../../../src/utils/logger.ts';
-import { PART_SUFFIX, atomicCopyFile, atomicReplaceFile } from '../../../src/workers/utils/atomic-file.ts';
+import {
+  PART_SUFFIX,
+  atomicCopyFile,
+  atomicReplaceFile,
+  moveOrCopyFile,
+} from '../../../src/workers/utils/atomic-file.ts';
 
 const mockLog = { debug: () => {}, warn: () => {} } as unknown as AppLogger;
 
@@ -119,5 +124,38 @@ describe('atomicReplaceFile', () => {
 
     assert.equal(await readFile(finalPath, 'utf8'), 'FIRST');
     assert.equal(await exists(partPath), false);
+  });
+});
+
+describe('moveOrCopyFile', () => {
+  it('renames on the same filesystem, removing the source', async (t) => {
+    const dir = await makeTmpDir();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = path.join(dir, 'tmp', 'vod.mp4');
+    const dest = path.join(dir, 'storage', 'vod.mp4');
+    await mkdir(path.dirname(source), { recursive: true });
+    await writeFile(source, 'video-bytes');
+
+    const moved = await moveOrCopyFile(source, dest, { log: mockLog });
+
+    assert.equal(moved, true);
+    assert.equal(await exists(source), false);
+    assert.equal(await readFile(dest, 'utf8'), 'video-bytes');
+  });
+
+  it('is idempotent when a previous attempt already moved the file', async (t) => {
+    const dir = await makeTmpDir();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const source = path.join(dir, 'gone.mp4');
+    const dest = path.join(dir, 'dest.mp4');
+    await writeFile(dest, 'already-there');
+
+    assert.equal(await moveOrCopyFile(source, dest, { log: { ...mockLog, info: () => {} } as AppLogger }), true);
+  });
+
+  it('throws when neither source nor destination exists', async (t) => {
+    const dir = await makeTmpDir();
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await assert.rejects(() => moveOrCopyFile(path.join(dir, 'a'), path.join(dir, 'b'), { log: mockLog }));
   });
 });
