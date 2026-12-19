@@ -161,76 +161,59 @@ function trackProgress(
   });
 }
 
-export async function splitVideo(
-  filePath: string,
-  duration: number,
-  splitDuration: number,
-  vodId: string,
-  onProgress?: (percent: number, part: number) => void,
-  onStart?: (cmd: string) => void,
-  /** Where to write the parts. Defaults to next to the source. */
-  outputDirOverride?: string
-): Promise<string[]> {
-  const outputDir = outputDirOverride ?? path.dirname(filePath);
-  await fsPromises.mkdir(outputDir, { recursive: true });
-  const parts: string[] = [];
-  const totalParts = Math.ceil(duration / splitDuration);
+export interface CutVideoSegmentOptions {
+  source: string;
+  start: number;
+  duration: number;
+  outputFile: string;
+  /** Move the moov atom to the front (used for YouTube split parts). */
+  faststart?: boolean;
+  onProgress?: ((percent: number) => void) | undefined;
+  onStart?: ((cmd: string) => void) | undefined;
+}
 
-  for (let i = 0; i < totalParts; i++) {
-    const start = i * splitDuration;
-    const partFile = path.join(outputDir, `${vodId}-part-${i + 1}.mp4`);
+/**
+ * Stream-copies `[start, start + duration)` of `source` into `outputFile`.
+ * On failure the partial output is deleted, so a failed cut (e.g. disk full)
+ * never leaves tens of GB behind on TMP_PATH.
+ */
+export async function cutVideoSegment(options: CutVideoSegmentOptions): Promise<string> {
+  const { source, start, duration, outputFile, faststart = false, onProgress, onStart } = options;
+  await fsPromises.mkdir(path.dirname(outputFile), { recursive: true });
 
-    const percent = ((i + 1) / totalParts) * 100;
-    onProgress?.(Math.round(percent), i + 1);
+  const args = [
+    '-v',
+    'info',
+    '-threads',
+    '0',
+    '-thread_queue_size',
+    '1024',
+    '-i',
+    source,
+    '-ss',
+    start.toString(),
+    '-t',
+    duration.toString(),
+    '-c',
+    'copy',
+    '-copyts',
+    '-start_at_zero',
+    '-avoid_negative_ts',
+    'make_zero',
+    '-map_metadata',
+    '0',
+    ...(faststart ? ['-movflags', '+faststart'] : []),
+    '-y',
+    outputFile,
+  ];
 
-    await new Promise<void>((resolve, reject) => {
-      const args = [
-        '-v',
-        'info',
-        '-threads',
-        '0',
-        '-thread_queue_size',
-        '1024',
-        '-i',
-        filePath,
-        '-ss',
-        start.toString(),
-        '-t',
-        splitDuration.toString(),
-        '-c',
-        'copy',
-        '-copyts',
-        '-start_at_zero',
-        '-avoid_negative_ts',
-        'make_zero',
-        '-map_metadata',
-        '0',
-        '-movflags',
-        '+faststart',
-        '-y',
-        partFile,
-      ];
-
-      const cmdStr = `ffmpeg ${args.join(' ')}`;
-      const proc = spawn('ffmpeg', args);
-      trackProgress(proc, cmdStr, splitDuration, undefined, onStart).catch(() => {});
-
-      proc.on('close', (code) => {
-        if (code === 0) {
-          parts.push(partFile);
-          resolve();
-        } else {
-          reject(new Error(`FFmpeg split exited with code ${code}`));
-        }
-      });
-
-      proc.on('error', (err: Error) => {
-        reject(err);
-      });
-    });
+  try {
+    await runFfmpeg(args, duration, onProgress, onStart);
+  } catch (error) {
+    await fsPromises.rm(outputFile, { force: true }).catch(() => {});
+    throw error;
   }
-
-  return parts;
+  return outputFile;
 }
 
 export async function trimVideo(
@@ -244,37 +227,8 @@ export async function trimVideo(
   outputDirOverride?: string
 ): Promise<string> {
   const outputDir = outputDirOverride ?? path.dirname(filePath);
-  await fsPromises.mkdir(outputDir, { recursive: true });
   const outputFile = path.join(outputDir, `${vodId}-${start}-${duration}.mp4`);
-
-  const args = [
-    '-v',
-    'info',
-    '-threads',
-    '0',
-    '-thread_queue_size',
-    '1024',
-    '-i',
-    filePath,
-    '-ss',
-    start.toString(),
-    '-t',
-    duration.toString(),
-    '-c',
-    'copy',
-    '-copyts',
-    '-start_at_zero',
-    '-avoid_negative_ts',
-    'make_zero',
-    '-map_metadata',
-    '0',
-    '-y',
-    outputFile,
-  ];
-
-  await runFfmpeg(args, duration, onProgress, onStart);
-
-  return outputFile;
+  return cutVideoSegment({ source: filePath, start, duration, outputFile, onProgress, onStart });
 }
 
 export interface VideoMetadata {

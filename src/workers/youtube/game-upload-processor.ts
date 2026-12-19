@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { Kysely } from 'kysely';
 import { GameUpsertSchema } from '../../config/schemas.ts';
 import type { TenantConfig } from '../../config/types.ts';
@@ -13,7 +14,8 @@ import dayjs from '../../utils/dayjs.ts';
 import type { AppLogger } from '../../utils/logger.ts';
 import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
-import { getMetadata, splitVideo, trimVideo } from '../utils/ffmpeg.ts';
+import { getMetadata, trimVideo } from '../utils/ffmpeg.ts';
+import { assertScratchSpace, cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata, computeGameSegmentPart } from './metadata-builder.ts';
 import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
 
@@ -44,6 +46,8 @@ export interface GameUploadAndUpsertParams {
   dbId: number;
   vodId: string;
   filePath: string;
+  /** Don't delete filePath after upload (it's the VOD source, not a trimmed clip). */
+  keepFile?: boolean;
   chapterStart: number;
   chapterEnd: number;
   chapterDuration: number;
@@ -358,8 +362,11 @@ async function uploadAndUpsertGame(params: GameUploadAndUpsertParams): Promise<{
   await publishVodUpdate(tenantId, dbId);
   await publishGameUpdate(tenantId);
 
-  // filePath is normally the trimmed clip; never delete an archived source.
-  await deleteTmpFileIfExists(filePath);
+  // filePath is normally the trimmed clip. Never delete the VOD source (keepFile) or
+  // anything outside TMP_PATH.
+  if (params.keepFile !== true) {
+    await deleteTmpFileIfExists(filePath);
+  }
 
   if (gameRecord == null) throw new Error('Failed to insert game record');
   return { videoId: result.videoId, gameId: String(gameRecord.id) };
@@ -390,6 +397,35 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
         );
       }
     }
+
+    const sourceDuration = sourceMeta?.duration ?? chapterStart + chapterDuration;
+    const gameDuration = Math.max(0, Math.min(chapterDuration, sourceDuration - chapterStart));
+
+    // Longer than YouTube allows: cut each part straight from the source, one at a time.
+    // Trimming the whole game first and then splitting the trim needed two extra
+    // full-length copies on TMP_PATH (156 GB each for a 48 h stream).
+    if (gameDuration > YouTube.MAX_DURATION) {
+      return await processSplitGameUpload(
+        { ...ctx, displayName: channelName },
+        { source: filePath, sourceDuration, offset: chapterStart, gameDuration }
+      );
+    }
+
+    // The "clip" is the whole VOD (single-game stream): upload the source as is.
+    // A trim would just be a full copy.
+    const coversWholeSource = chapterStart <= 1 && chapterStart + gameDuration >= sourceDuration - 1;
+    if (coversWholeSource) {
+      log.info({ vodId, gameDuration }, 'Game spans the whole VOD - uploading the source file without trimming');
+      return await processSingleGameUpload({ ...ctx, displayName: channelName }, filePath, { keepFile: true });
+    }
+
+    await assertScratchSpace({
+      sourcePath: filePath,
+      sourceDuration,
+      cutDuration: gameDuration,
+      label: `Game clip "${chapterName}"`,
+      log,
+    });
 
     const trimAlertMessageId = await initRichAlert({
       title: `✂️ Trimming Game Clip`,
@@ -487,6 +523,13 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
         'Pre-trimmed game file exceeds YouTube max; clamping tail instead of splitting'
       );
 
+      await assertScratchSpace({
+        sourcePath: trimmedPath,
+        sourceDuration: trimmedDuration,
+        cutDuration: YouTube.MAX_DURATION - 2,
+        label: `Game clip "${chapterName}" (clamp)`,
+        log,
+      });
       const clampedPath = await trimVideo(
         trimmedPath,
         0,
@@ -502,13 +545,21 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
       return await processSingleGameUpload({ ...ctx, displayName: channelName }, clampedPath);
     }
 
-    return await processSplitGameUpload({ ...ctx, displayName: channelName }, trimmedPath, trimmedDuration);
+    // Stream-copy keyframe rounding pushed a trimmed clip just past the limit.
+    return await processSplitGameUpload(
+      { ...ctx, displayName: channelName },
+      { source: trimmedPath, sourceDuration: trimmedDuration, offset: 0, gameDuration: trimmedDuration }
+    );
   } else {
     return await processSingleGameUpload({ ...ctx, displayName: channelName }, trimmedPath);
   }
 }
 
-async function processSingleGameUpload(ctx: GameUploadContext, trimmedPath: string): Promise<GameUploadResult> {
+async function processSingleGameUpload(
+  ctx: GameUploadContext,
+  trimmedPath: string,
+  options: { keepFile?: boolean } = {}
+): Promise<GameUploadResult> {
   const {
     tenantId,
     dbId,
@@ -533,6 +584,7 @@ async function processSingleGameUpload(ctx: GameUploadContext, trimmedPath: stri
     dbId,
     vodId,
     filePath: trimmedPath,
+    keepFile: options.keepFile === true,
     chapterStart,
     chapterEnd,
     chapterDuration,
@@ -551,11 +603,23 @@ async function processSingleGameUpload(ctx: GameUploadContext, trimmedPath: stri
   return { success: true, ...result, filePath: ctx.filePath };
 }
 
-async function processSplitGameUpload(
-  ctx: GameUploadContext,
-  trimmedPath: string,
-  trimmedDuration: number
-): Promise<GameUploadResult> {
+interface GameSplitSource {
+  /** File the parts are cut from (the VOD, or an already-trimmed clip). */
+  source: string;
+  /** Duration of `source` in seconds. */
+  sourceDuration: number;
+  /** Where the game starts inside `source`. */
+  offset: number;
+  /** Length of the game in seconds. */
+  gameDuration: number;
+}
+
+/**
+ * Uploads a game longer than YouTube's maximum as several videos. Each part is cut
+ * straight from the source, uploaded and deleted before the next one is cut, so at
+ * most one part (<= YouTube.MAX_DURATION) sits on TMP_PATH at a time.
+ */
+async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSource): Promise<GameUploadResult> {
   const {
     tenantId,
     dbId,
@@ -573,7 +637,10 @@ async function processSplitGameUpload(
     log,
   } = ctx;
   const channelName = displayName;
+  const { source, sourceDuration, offset, gameDuration } = split;
+  const trimmedDuration = gameDuration;
   const totalParts = Math.ceil(trimmedDuration / YouTube.MAX_DURATION);
+  const scratchDir = getScratchDir({ tenantId: ctx.tenantId, vodId, sourcePath: source });
 
   const splitAlertMessageId = await initRichAlert({
     title: `✂️ Game Clip Splitting in Progress`,
@@ -587,39 +654,6 @@ async function processSplitGameUpload(
     timestamp: new Date().toISOString(),
   });
 
-  let splitGameFfmpegCmd: string | undefined;
-  const splitPaths = await splitVideo(
-    trimmedPath,
-    trimmedDuration,
-    YouTube.MAX_DURATION,
-    `${vodId}-game`,
-    (percent: number) => {
-      const alertFields: Array<{ name: string; value: string; inline: boolean }> = [
-        { name: 'Progress', value: createProgressBar(percent), inline: false },
-      ];
-      if (splitGameFfmpegCmd != null) {
-        alertFields.push({ name: 'FFmpeg', value: `\`${splitGameFfmpegCmd.substring(0, 500)}\``, inline: false });
-      }
-      safeUpdateAlert(
-        splitAlertMessageId,
-        {
-          title: `✂️ Splitting Game Clip`,
-          description: `${channelName} - Game clip exceeds YouTube max duration`,
-          status: 'warning',
-          fields: alertFields,
-          timestamp: new Date().toISOString(),
-          updatedTimestamp: new Date().toISOString(),
-        },
-        log,
-        vodId
-      );
-    },
-    (cmd) => {
-      splitGameFfmpegCmd = cmd;
-    },
-    getScratchDir({ tenantId: ctx.tenantId, vodId, sourcePath: trimmedPath })
-  );
-
   const uploadedGameVideos: Array<{ id: string; part: number; startTime: number; endTime: number; gameId: string }> =
     [];
 
@@ -627,11 +661,33 @@ async function processSplitGameUpload(
     const currentPartNum = i + 1;
     const startTime = i * YouTube.MAX_DURATION;
     const endTime = Math.min(startTime + YouTube.MAX_DURATION, trimmedDuration);
-    const splitPath = splitPaths[i];
-    if (splitPath == null) {
-      log.warn({ part: currentPartNum, totalParts }, 'Missing split path for part');
-      continue;
-    }
+    const partLabel = `Game "${chapterName}" part ${currentPartNum}/${totalParts}`;
+
+    safeUpdateAlert(
+      splitAlertMessageId,
+      {
+        title: `✂️ Splitting Game Clip`,
+        description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
+        status: 'warning',
+        fields: [{ name: 'Progress', value: createProgressBar(Math.round((i / totalParts) * 100)), inline: false }],
+        timestamp: new Date().toISOString(),
+        updatedTimestamp: new Date().toISOString(),
+      },
+      log,
+      vodId
+    );
+
+    const splitPath = await cutWithScratchSpace({
+      source,
+      sourceDuration,
+      start: offset + startTime,
+      duration: endTime - startTime,
+      outputFile: path.join(scratchDir, `${vodId}-game-${chapterGameId ?? 'unknown'}-part-${currentPartNum}.mp4`),
+      faststart: true,
+      label: partLabel,
+      log,
+      canDelayJob: i === 0,
+    });
 
     const uploadResult = await uploadAndUpsertGame({
       tenantId,
@@ -662,6 +718,12 @@ async function processSplitGameUpload(
       endTime,
       gameId: uploadResult.gameId,
     });
+  }
+
+  // A trimmed clip that only needed splitting because of keyframe rounding is scratch;
+  // the VOD source itself (ctx.filePath) is never deleted here.
+  if (source !== ctx.filePath) {
+    await deleteTmpFileIfExists(source);
   }
 
   safeUpdateAlert(

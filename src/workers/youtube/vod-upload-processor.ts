@@ -1,3 +1,4 @@
+import path from 'node:path';
 import type { Kysely } from 'kysely';
 import type { TenantConfig } from '../../config/types.ts';
 import { getDisplayName } from '../../config/types.ts';
@@ -13,7 +14,8 @@ import { toHHMMSS } from '../../utils/formatting.ts';
 import type { AppLogger } from '../../utils/logger.ts';
 import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
-import { getMetadata, splitVideo } from '../utils/ffmpeg.ts';
+import { getMetadata } from '../utils/ffmpeg.ts';
+import { cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata } from './metadata-builder.ts';
 import { getEffectiveSplitDuration } from './validation.ts';
 import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
@@ -135,49 +137,46 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
     timestamp: new Date().toISOString(),
   });
 
-  let splitFfmpegCmd: string | undefined;
-  const parts = await splitVideo(
-    filePath,
-    duration,
-    splitDuration,
-    vodId,
-    (percent: number, partNum: number) => {
-      const alertFields: Array<{ name: string; value: string; inline: boolean }> = [
-        { name: 'VOD ID', value: vodId, inline: true },
-        { name: 'Part Progress', value: `${partNum}/${totalParts}`, inline: true },
-        { name: 'Overall Progress', value: createProgressBar(percent), inline: false },
-      ];
-      if (splitFfmpegCmd != null) {
-        alertFields.push({ name: 'FFmpeg', value: `\`${splitFfmpegCmd.substring(0, 500)}\``, inline: false });
-      }
-      safeUpdateAlert(
-        splitAlertMessageId,
-        {
-          title: '📺 Splitting VOD',
-          description: `${channelName} - Processing part ${partNum}/${totalParts}`,
-          status: 'warning',
-          fields: alertFields,
-          timestamp: new Date().toISOString(),
-          updatedTimestamp: new Date().toISOString(),
-        },
-        log,
-        vodId
-      );
-    },
-    (cmd) => {
-      splitFfmpegCmd = cmd;
-    },
-    getScratchDir({ tenantId, vodId, sourcePath: filePath })
-  );
+  const scratchDir = getScratchDir({ tenantId, vodId, sourcePath: filePath });
 
   const uploadedVideos: Array<{ id: string; part: number; duration: number; thumbnailUrl: string }> = [];
 
-  for (let i = 0; i < parts.length; i++) {
+  // Cut, upload and delete one part at a time: at most one part (<= splitDuration)
+  // is on TMP_PATH, instead of a full copy of the VOD as all parts at once.
+  for (let i = 0; i < totalParts; i++) {
     const currentPartNum = i + 1;
-    const partPath = parts[i];
-    if (partPath == null) continue;
+    const partDuration = i === totalParts - 1 ? duration - i * splitDuration : splitDuration;
 
-    const partDuration = i === parts.length - 1 ? duration - i * splitDuration : splitDuration;
+    safeUpdateAlert(
+      splitAlertMessageId,
+      {
+        title: '📺 Splitting VOD',
+        description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
+        status: 'warning',
+        fields: [
+          { name: 'VOD ID', value: vodId, inline: true },
+          { name: 'Part Progress', value: `${currentPartNum}/${totalParts}`, inline: true },
+          { name: 'Overall Progress', value: createProgressBar(Math.round((i / totalParts) * 100)), inline: false },
+        ],
+        timestamp: new Date().toISOString(),
+        updatedTimestamp: new Date().toISOString(),
+      },
+      log,
+      vodId
+    );
+
+    const partPath = await cutWithScratchSpace({
+      source: filePath,
+      sourceDuration: duration,
+      start: i * splitDuration,
+      duration: partDuration,
+      outputFile: path.join(scratchDir, `${vodId}-part-${currentPartNum}.mp4`),
+      faststart: true,
+      label: `VOD part ${currentPartNum}/${totalParts}`,
+      log,
+      // Only before the first upload may a lack of space restart the job.
+      canDelayJob: i === 0,
+    });
 
     const { title: partTitle, description: youtubeDescription } = buildYoutubeMetadata({
       channelName,

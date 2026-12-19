@@ -75,11 +75,23 @@ export function wrapWorkerProcessor<TJobData, TCtx extends { log: AppLogger }, T
       const hardAborted = signal?.aborted === true && signal.reason !== Jobs.CANCEL_REASON_STOP;
       if (isNoSpaceError(error) && token != null && !hardAborted) {
         outcome = { failed: true, error, willRetry: true, diskFull: true };
-        const retryAt = Date.now() + Disk.WAIT_POLL_MS * 4;
+        // Back off: 2, 4, 8 ... min, capped. The count lives in job data so the admin
+        // jobs page shows how long a job has been waiting for space.
+        const data = (job.data ?? {}) as Record<string, unknown>;
+        const delays = typeof data.diskFullDelays === 'number' ? data.diskFullDelays : 0;
+        const delayMs = Math.min(Disk.WAIT_POLL_MS * 4 * 2 ** delays, Disk.MAX_DISK_FULL_DELAY_MS);
+        const retryAt = Date.now() + delayMs;
         (ctx?.log ?? getLogger()).warn(
-          { jobId: job.id, queue: job.queueName, retryAt },
+          {
+            jobId: job.id,
+            queue: job.queueName,
+            retryAt,
+            diskFullDelays: delays + 1,
+            reason: extractErrorDetails(error).message,
+          },
           'TMP_PATH is full - delaying job instead of failing it'
         );
+        await job.updateData({ ...data, diskFullDelays: delays + 1 } as TJobData);
         await job.moveToDelayed(retryAt, token);
         throw new DelayedError();
       }

@@ -23,6 +23,17 @@ its uploads finished. Now the SSD only holds streams that are recording or conve
 
 - Uploads read the archived MP4 from `VOD_PATH`. Trims, game clips and >12 h splits are
   written to `TMP_PATH/<tenant>/<vod>/` (SSD) and deleted after each upload.
+- Videos longer than YouTube's limit (VOD or game) are cut **one part at a time**
+  straight from the source: cut part 1, upload, delete, cut part 2, ... At most one
+  part (≤ 12 h) is on the SSD. A game that spans the whole VOD is uploaded from the
+  source without trimming.
+- Before every cut (and before DMCA blackout/mute), the worker checks that the output
+  fits while leaving `TMP_LOW_FREE_GB` free. If not, the job is delayed **without
+  writing anything** (2, 4, 8 … up to 30 min; `diskFullDelays` in the job data counts
+  them). If it could never fit on the disk, the job fails once with the reason.
+  Parts after the first wait in place instead, so a restart never re-uploads parts
+  that are already on YouTube.
+- A failed ffmpeg cut deletes its partial output.
 - If finalize can't reach storage, it retries with backoff and the uploads wait. After
   the last attempt the tmp files are **kept** (they may be the only copy): fix the
   mount, then retry the finalize job from the admin jobs API and the uploads continue.

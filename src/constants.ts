@@ -333,6 +333,8 @@ export const Disk = {
   STAT_CACHE_MS: 5_000,
   /** How long a job sleeps between free-space checks while waiting for space. */
   WAIT_POLL_MS: 30_000,
+  /** Longest delay between retries of a job parked because TMP_PATH was full. */
+  MAX_DISK_FULL_DELAY_MS: 30 * 60_000,
   /** Resume paused workers only once free space is this much above the low threshold (hysteresis). */
   RESUME_MARGIN_GB: 5,
   /** Extra free space required on top of the segment size before an HLS -> MP4 conversion starts. */

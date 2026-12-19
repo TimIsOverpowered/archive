@@ -23,7 +23,8 @@ import { defaultJobOptions, getFlowProducer, getVodFinalizeFileQueue, getYoutube
 import type { BaseWorkerContext } from './types.ts';
 import type { DmcaWorkerAlerts } from './utils/alert-factories.ts';
 import { createDmcaWorkerAlerts, type DmcaClaimInfo, safeUpdateAlert } from './utils/alert-factories.ts';
-import { trimVideo } from './utils/ffmpeg.ts';
+import { getMetadata, trimVideo } from './utils/ffmpeg.ts';
+import { assertScratchSpace } from './utils/scratch-space.ts';
 import { getJobContext } from './utils/job-context.ts';
 
 export interface DmcaProcessorContext extends BaseWorkerContext {
@@ -172,6 +173,15 @@ export async function trimDmcaVideo(ctx: DmcaProcessorContext): Promise<void> {
 
     ctx.log.info({ vodId: ctx.vodId, part: ctx.part }, 'Extracting part from VOD');
 
+    const partSourceDuration = (await getMetadata(ctx.filePath))?.duration ?? splitDuration;
+    await assertScratchSpace({
+      sourcePath: ctx.filePath,
+      sourceDuration: partSourceDuration,
+      cutDuration: Math.min(splitDuration, Math.max(0, partSourceDuration - startOffset)),
+      label: `DMCA part ${ctx.part} extract`,
+      log: ctx.log,
+    });
+
     let dmcaTrimFfmpegCmd: string | undefined;
     const trimStartTime = Date.now();
 
@@ -229,6 +239,14 @@ export async function trimDmcaVideo(ctx: DmcaProcessorContext): Promise<void> {
       { vodId: ctx.vodId, gameId: ctx.gameId, gameStart: ctx.gameStart, gameDuration: ctx.gameDuration },
       'Trimming VOD to game range'
     );
+
+    await assertScratchSpace({
+      sourcePath: ctx.processedPath,
+      sourceDuration: (await getMetadata(ctx.processedPath))?.duration ?? ctx.gameDuration,
+      cutDuration: ctx.gameDuration,
+      label: 'DMCA game trim',
+      log: ctx.log,
+    });
 
     let dmcaGameTrimFfmpegCmd: string | undefined;
     const gameTrimStartTime = Date.now();
@@ -351,6 +369,14 @@ export async function processDmcaClaims(ctx: DmcaProcessorContext): Promise<void
       blackoutSections.push({ startSeconds, durationSeconds, endSeconds });
     }
 
+    // Blackout rewrites the whole file: make sure a full copy fits before starting.
+    await assertScratchSpace({
+      sourcePath: ctx.processedPath,
+      sourceDuration: 1,
+      cutDuration: 1,
+      label: 'DMCA blackout',
+      log: ctx.log,
+    });
     const blackoutedPath = await blackoutVideoSections(ctx.processedPath, ctx.vodId, blackoutSections, ctx.workDir, {
       onProgress: (pct) => {
         sendAlert('blackout-video', pct);
@@ -389,6 +415,14 @@ export async function processDmcaClaims(ctx: DmcaProcessorContext): Promise<void
     );
 
     const mutedPath = `${ctx.processedPath.replace('.mp4', '-muted.mp4')}`;
+    // Muting rewrites the whole file: make sure a full copy fits before starting.
+    await assertScratchSpace({
+      sourcePath: ctx.processedPath,
+      sourceDuration: 1,
+      cutDuration: 1,
+      label: 'DMCA mute',
+      log: ctx.log,
+    });
 
     const mutedResult = await muteAudioSections(
       ctx.processedPath,

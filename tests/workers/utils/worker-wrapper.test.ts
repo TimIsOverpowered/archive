@@ -129,8 +129,12 @@ describe('wrapWorkerProcessor disk-full handling', () => {
       queueName: 'vod_live',
       opts: { attempts: 3 },
       attemptsMade: 2,
+      data: {} as Record<string, unknown>,
       moveToDelayed: async (ts: number, token: string) => {
         moveToDelayedCalls.push({ ts, token });
+      },
+      updateData: async (data: Record<string, unknown>) => {
+        job.data = data;
       },
     };
     return { job, moveToDelayedCalls };
@@ -168,6 +172,20 @@ describe('wrapWorkerProcessor disk-full handling', () => {
     assert.equal(moveToDelayedCalls[0]?.token, 'token-1');
     assert.ok(outcome);
     assert.equal(outcome.diskFull, true);
+  });
+
+  it('backs off longer on each disk-full delay and records the count in job data', async () => {
+    const { job, moveToDelayedCalls } = makeDelayableJob();
+    const enospc = Object.assign(new Error('write failed'), { code: 'ENOSPC' });
+    const processor = makeProcessor(enospc, () => {});
+
+    for (let i = 0; i < 3; i++) {
+      await assert.rejects(() => processor(job as any, 'token-1'));
+    }
+    assert.equal(job.data.diskFullDelays, 3);
+    const now = Date.now();
+    const delays = moveToDelayedCalls.map((c) => c.ts - now);
+    assert.ok((delays[1] ?? 0) > (delays[0] ?? 0) && (delays[2] ?? 0) > (delays[1] ?? 0));
   });
 
   it('detects "No space left on device" in an ffmpeg error message', async () => {
