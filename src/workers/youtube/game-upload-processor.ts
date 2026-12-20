@@ -17,6 +17,7 @@ import { safeUpdateAlert } from '../utils/alert-factories.ts';
 import { getMetadata, trimVideo } from '../utils/ffmpeg.ts';
 import { assertScratchSpace, cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata, computeGameSegmentPart } from './metadata-builder.ts';
+import { noPartProgress, type PartProgress } from './part-progress.ts';
 import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
 
 export interface GameUploadContext {
@@ -39,6 +40,8 @@ export interface GameUploadContext {
   db: Kysely<StreamerDB>;
   config: TenantConfig;
   log: AppLogger;
+  /** Parts already uploaded by an earlier attempt of this job (skipped on retry). */
+  partProgress?: PartProgress | undefined;
 }
 
 export interface GameUploadAndUpsertParams {
@@ -48,6 +51,7 @@ export interface GameUploadAndUpsertParams {
   filePath: string;
   /** Don't delete filePath after upload (it's the VOD source, not a trimmed clip). */
   keepFile?: boolean;
+  partProgress?: PartProgress | undefined;
   chapterStart: number;
   chapterEnd: number;
   chapterDuration: number;
@@ -293,41 +297,55 @@ async function uploadAndUpsertGame(params: GameUploadAndUpsertParams): Promise<{
 
   const gamePrivacyStatus = config.youtube?.gameVisibility ?? 'public';
 
-  const uploadAlertMessageId = await initRichAlert({
-    title: part != null ? `🎮 Game Upload (Part ${currentPartNum}/${totalParts})` : '🎮 Game Upload Started',
-    description: `${displayName} - Uploading "${chapterName}" to YouTube`,
-    status: 'warning',
-    fields: [
-      { name: 'Streamer', value: displayName, inline: true },
-      { name: 'Game', value: chapterName, inline: true },
-      { name: 'VOD ID', value: vodId, inline: false },
-    ],
-    timestamp: new Date().toISOString(),
-  });
+  const progress = params.partProgress ?? noPartProgress;
+  const alreadyUploaded = progress.get(currentPartNum);
+  let result: { videoId: string; thumbnailUrl?: string | null | undefined };
+  if (alreadyUploaded != null) {
+    params.log.info(
+      { vodId, part: currentPartNum, videoId: alreadyUploaded.videoId },
+      'Part already uploaded by an earlier attempt - skipping upload, saving it to the database'
+    );
+    result = alreadyUploaded;
+  } else {
+    const uploadAlertMessageId = await initRichAlert({
+      title: part != null ? `🎮 Game Upload (Part ${currentPartNum}/${totalParts})` : '🎮 Game Upload Started',
+      description: `${displayName} - Uploading "${chapterName}" to YouTube`,
+      status: 'warning',
+      fields: [
+        { name: 'Streamer', value: displayName, inline: true },
+        { name: 'Game', value: chapterName, inline: true },
+        { name: 'VOD ID', value: vodId, inline: false },
+      ],
+      timestamp: new Date().toISOString(),
+    });
 
-  const onUploadProgress =
-    uploadAlertMessageId != null
-      ? createYoutubeUploadProgressHandler({
-          messageId: uploadAlertMessageId,
-          type: 'game',
-          channelName,
-          gameName: chapterName,
-          videoTitle: ytTitle,
-          privacyStatus: gamePrivacyStatus,
-          ...(part != null && totalParts != null && { part: currentPartNum, totalParts }),
-        })
-      : () => {};
+    const onUploadProgress =
+      uploadAlertMessageId != null
+        ? createYoutubeUploadProgressHandler({
+            messageId: uploadAlertMessageId,
+            type: 'game',
+            channelName,
+            gameName: chapterName,
+            videoTitle: ytTitle,
+            privacyStatus: gamePrivacyStatus,
+            ...(part != null && totalParts != null && { part: currentPartNum, totalParts }),
+          })
+        : () => {};
 
-  const result = await uploadVideo(
-    tenantId,
-    channelName,
-    filePath,
-    ytTitle,
-    youtubeDescription,
-    gamePrivacyStatus,
-    onUploadProgress,
-    chapterDuration
-  );
+    const uploaded = await uploadVideo(
+      tenantId,
+      channelName,
+      filePath,
+      ytTitle,
+      youtubeDescription,
+      gamePrivacyStatus,
+      onUploadProgress,
+      chapterDuration
+    );
+    // Record it before anything else can fail, so a retry never uploads it again.
+    await progress.record(currentPartNum, { videoId: uploaded.videoId, thumbnailUrl: uploaded.thumbnailUrl });
+    result = uploaded;
+  }
 
   GameUpsertSchema.parse({
     game_id: chapterGameId,
@@ -409,6 +427,11 @@ export async function processGameUpload(ctx: GameUploadContext): Promise<GameUpl
         { ...ctx, displayName: channelName },
         { source: filePath, sourceDuration, offset: chapterStart, gameDuration }
       );
+    }
+
+    // Uploaded by an earlier attempt that failed afterwards: don't trim again.
+    if (ctx.partProgress?.get(1) != null) {
+      return await processSingleGameUpload({ ...ctx, displayName: channelName }, filePath, { keepFile: true });
     }
 
     // The "clip" is the whole VOD (single-game stream): upload the source as is.
@@ -585,6 +608,7 @@ async function processSingleGameUpload(
     vodId,
     filePath: trimmedPath,
     keepFile: options.keepFile === true,
+    partProgress: ctx.partProgress,
     chapterStart,
     chapterEnd,
     chapterDuration,
@@ -677,23 +701,30 @@ async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSo
       vodId
     );
 
-    const splitPath = await cutWithScratchSpace({
-      source,
-      sourceDuration,
-      start: offset + startTime,
-      duration: endTime - startTime,
-      outputFile: path.join(scratchDir, `${vodId}-game-${chapterGameId ?? 'unknown'}-part-${currentPartNum}.mp4`),
-      faststart: true,
-      label: partLabel,
-      log,
-      canDelayJob: i === 0,
-    });
+    // Already on YouTube from an earlier attempt: no need to cut it again.
+    const alreadyUploaded = ctx.partProgress?.get(currentPartNum) != null;
+    const splitPath = alreadyUploaded
+      ? source
+      : await cutWithScratchSpace({
+          source,
+          sourceDuration,
+          start: offset + startTime,
+          duration: endTime - startTime,
+          outputFile: path.join(scratchDir, `${vodId}-game-${chapterGameId ?? 'unknown'}-part-${currentPartNum}.mp4`),
+          faststart: true,
+          label: partLabel,
+          log,
+          // Only while nothing is on YouTube yet may a lack of space restart the job.
+          canDelayJob: uploadedGameVideos.length === 0 && ctx.partProgress?.get(1) == null,
+        });
 
     const uploadResult = await uploadAndUpsertGame({
       tenantId,
       dbId,
       vodId,
       filePath: splitPath,
+      keepFile: alreadyUploaded,
+      partProgress: ctx.partProgress,
       chapterStart: startTime + chapterStart,
       chapterDuration: endTime - startTime,
       chapterName,

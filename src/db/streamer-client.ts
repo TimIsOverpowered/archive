@@ -20,6 +20,29 @@ class PoolManager {
   private pools = new Map<string, PgPoolEntry>();
   private cleanupIntervalId: NodeJS.Timeout | null = null;
   private creationLocks = new Map<string, Promise<Kysely<StreamerDB>>>();
+  /**
+   * Running jobs per tenant. Jobs keep the Kysely instance they got at start for
+   * their whole run (a game upload can go hours without a query), so a held pool
+   * is never evicted: destroying it would make the job's next query fail with
+   * "driver has already been destroyed".
+   */
+  private holds = new Map<string, number>();
+
+  hold(tenantId: string): void {
+    this.holds.set(tenantId, (this.holds.get(tenantId) ?? 0) + 1);
+  }
+
+  release(tenantId: string): void {
+    const count = (this.holds.get(tenantId) ?? 0) - 1;
+    if (count > 0) this.holds.set(tenantId, count);
+    else this.holds.delete(tenantId);
+    // Releasing counts as use, so the idle timer starts from the end of the job.
+    this.touchPool(tenantId);
+  }
+
+  private isHeld(tenantId: string): boolean {
+    return (this.holds.get(tenantId) ?? 0) > 0;
+  }
 
   constructor(private readonly PoolCtor: typeof Pool = Pool) {}
 
@@ -88,6 +111,7 @@ class PoolManager {
   async evictOldestIdleClient(): Promise<boolean> {
     let oldestEntry: [string, PgPoolEntry] | null = null;
     for (const [tenantId, entry] of this.pools.entries()) {
+      if (this.isHeld(tenantId)) continue;
       if (!oldestEntry || entry.lastAccessedAt < oldestEntry[1].lastAccessedAt) {
         oldestEntry = [tenantId, entry];
       }
@@ -111,7 +135,7 @@ class PoolManager {
 
     for (const [tenantId, entry] of this.pools.entries()) {
       const isFullyIdle = entry.pool.idleCount === entry.pool.totalCount;
-      if (entry.lastAccessedAt < cutoff && isFullyIdle) {
+      if (entry.lastAccessedAt < cutoff && isFullyIdle && !this.isHeld(tenantId)) {
         const idleDuration = now - entry.lastAccessedAt;
 
         try {
@@ -153,6 +177,7 @@ class PoolManager {
     this.stopCleanup();
     this.pools.clear();
     this.creationLocks.clear();
+    this.holds.clear();
   }
 
   getCount(): number {
@@ -213,6 +238,15 @@ async function closeClient(tenantId: string): Promise<void> {
 
 export async function closeAllClients(): Promise<void> {
   return poolManager.closeAll();
+}
+
+/** Keep this tenant's pool from being evicted until the matching releaseClient(). */
+export function holdClient(tenantId: string): void {
+  poolManager.hold(tenantId);
+}
+
+export function releaseClient(tenantId: string): void {
+  poolManager.release(tenantId);
 }
 
 export function startClientCleanup(): void {

@@ -34,6 +34,11 @@ its uploads finished. Now the SSD only holds streams that are recording or conve
   Parts after the first wait in place instead, so a restart never re-uploads parts
   that are already on YouTube.
 - A failed ffmpeg cut deletes its partial output.
+- Each uploaded part's YouTube video ID is saved in the job's data (`uploadedParts`)
+  the moment the upload finishes. If the job fails later and retries, those parts are
+  not cut or uploaded again; they're only written to the database.
+- A tenant's database pool stays open while any of its jobs is running, so long
+  uploads no longer fail with "driver has already been destroyed".
 - If finalize can't reach storage, it retries with backoff and the uploads wait. After
   the last attempt the tmp files are **kept** (they may be the only copy): fix the
   mount, then retry the finalize job from the admin jobs API and the uploads continue.

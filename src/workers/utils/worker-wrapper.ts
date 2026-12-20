@@ -1,5 +1,6 @@
 import { DelayedError, type Job, type Processor } from 'bullmq';
 import { Disk, Jobs } from '../../constants.ts';
+import { holdClient, releaseClient } from '../../db/streamer-client.ts';
 import { isNoSpaceError } from '../../utils/disk-space.ts';
 import { extractErrorDetails } from '../../utils/error.ts';
 import type { AppLogger } from '../../utils/logger.ts';
@@ -65,6 +66,9 @@ export function wrapWorkerProcessor<TJobData, TCtx extends { log: AppLogger }, T
   return async (job: Job<TJobData>, token?: string, signal?: AbortSignal): Promise<TResult> => {
     let ctx: TCtx | undefined;
     let outcome: WorkerOutcome = { failed: false, willRetry: false, diskFull: false };
+    // Keep the tenant's DB pool alive for the whole job (see PoolManager.hold).
+    const heldTenantId = (job.data as { tenantId?: unknown } | undefined)?.tenantId;
+    if (typeof heldTenantId === 'string') holdClient(heldTenantId);
 
     try {
       ctx = await buildCtx(job, signal);
@@ -106,8 +110,12 @@ export function wrapWorkerProcessor<TJobData, TCtx extends { log: AppLogger }, T
       }
       throw error;
     } finally {
-      if (ctx) {
-        await finallyHook(ctx, job, outcome);
+      try {
+        if (ctx) {
+          await finallyHook(ctx, job, outcome);
+        }
+      } finally {
+        if (typeof heldTenantId === 'string') releaseClient(heldTenantId);
       }
     }
   };

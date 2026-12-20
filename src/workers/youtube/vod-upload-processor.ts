@@ -18,6 +18,7 @@ import { getMetadata } from '../utils/ffmpeg.ts';
 import { cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata } from './metadata-builder.ts';
 import { getEffectiveSplitDuration } from './validation.ts';
+import { noPartProgress, type PartProgress, type UploadedPart } from './part-progress.ts';
 import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
 
 export interface VodUploadContext {
@@ -33,6 +34,8 @@ export interface VodUploadContext {
   part?: number | undefined;
   workDir?: string | undefined;
   skipFinalize?: boolean | undefined;
+  /** Parts already uploaded by an earlier attempt of this job (skipped on retry). */
+  partProgress?: PartProgress | undefined;
 }
 
 export interface VodUploadResult {
@@ -147,6 +150,19 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
     const currentPartNum = i + 1;
     const partDuration = i === totalParts - 1 ? duration - i * splitDuration : splitDuration;
 
+    // Already on YouTube from an earlier attempt of this job: don't cut or upload it again.
+    const previous = (ctx.partProgress ?? noPartProgress).get(currentPartNum);
+    if (previous != null) {
+      log.info({ vodId, part: currentPartNum, videoId: previous.videoId }, 'Part already uploaded - skipping');
+      uploadedVideos.push({
+        id: previous.videoId,
+        part: currentPartNum,
+        duration: partDuration,
+        thumbnailUrl: previous.thumbnailUrl,
+      });
+      continue;
+    }
+
     safeUpdateAlert(
       splitAlertMessageId,
       {
@@ -174,8 +190,8 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
       faststart: true,
       label: `VOD part ${currentPartNum}/${totalParts}`,
       log,
-      // Only before the first upload may a lack of space restart the job.
-      canDelayJob: i === 0,
+      // Only while nothing is on YouTube yet may a lack of space restart the job.
+      canDelayJob: uploadedVideos.length === 0,
     });
 
     const { title: partTitle, description: youtubeDescription } = buildYoutubeMetadata({
@@ -227,6 +243,10 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
       partDuration
     );
 
+    await (ctx.partProgress ?? noPartProgress).record(currentPartNum, {
+      videoId: result.videoId,
+      thumbnailUrl: result.thumbnailUrl,
+    });
     uploadedVideos.push({ id: result.videoId, part: i + 1, duration: partDuration, thumbnailUrl: result.thumbnailUrl });
     await deleteTmpFileIfExists(partPath);
   }
@@ -321,18 +341,31 @@ async function processSingleVodUpload(ctx: SingleVodUploadContext): Promise<VodU
         })
       : () => {};
 
-  const result = await uploadVideo(
-    tenantId,
-    channelName,
-    filePath,
-    title,
-    youtubeDescription,
-    privacyStatus as 'public' | 'unlisted' | 'private',
-    onUploadProgress,
-    duration
-  );
-
   const uploadPart = part ?? 1;
+  const progress = ctx.partProgress ?? noPartProgress;
+  const previous = progress.get(uploadPart);
+  let result: UploadedPart;
+  if (previous != null) {
+    ctx.log.info(
+      { vodId, part: uploadPart, videoId: previous.videoId },
+      'Already uploaded by an earlier attempt - skipping'
+    );
+    result = previous;
+  } else {
+    result = await uploadVideo(
+      tenantId,
+      channelName,
+      filePath,
+      title,
+      youtubeDescription,
+      privacyStatus as 'public' | 'unlisted' | 'private',
+      onUploadProgress,
+      duration
+    );
+    // Record it before anything else can fail, so a retry never uploads it again.
+    await progress.record(uploadPart, { videoId: result.videoId, thumbnailUrl: result.thumbnailUrl });
+  }
+
   const uploadedVideos = [{ id: result.videoId, part: uploadPart, duration, thumbnailUrl: result.thumbnailUrl }];
 
   if (!config.settings.saveMP4 || dmcaProcessed === true) {

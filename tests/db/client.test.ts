@@ -191,6 +191,38 @@ describe('DB Client Manager', () => {
   });
 
   describe('idle timeout eviction', () => {
+    it('never evicts a pool held by a running job, and evicts it once released and idle', async () => {
+      const config = createMockConfig('tenant-held');
+      await pm.createClient(config);
+      pm.hold('tenant-held');
+
+      // biome-ignore lint/complexity/useLiteralKeys: 'pools' is private, bracket access is intentional in tests
+      const entry = pm['pools'].get('tenant-held') as { lastAccessedAt: number };
+      entry.lastAccessedAt = Date.now() - 31 * 60 * 1000;
+
+      await pm.evictIdleClients();
+      assert.ok(pm.getClient('tenant-held'), 'held pool must survive the idle sweep');
+      assert.equal(await pm.evictOldestIdleClient(), false, 'held pool must not be LRU-evicted');
+
+      pm.release('tenant-held');
+      entry.lastAccessedAt = Date.now() - 31 * 60 * 1000;
+      await pm.evictIdleClients();
+      assert.equal(pm.getClient('tenant-held'), undefined);
+    });
+
+    it('keeps the pool held until every job for the tenant has released it', async () => {
+      await pm.createClient(createMockConfig('tenant-two-jobs'));
+      pm.hold('tenant-two-jobs');
+      pm.hold('tenant-two-jobs');
+      pm.release('tenant-two-jobs');
+
+      // biome-ignore lint/complexity/useLiteralKeys: 'pools' is private, bracket access is intentional in tests
+      const entry = pm['pools'].get('tenant-two-jobs') as { lastAccessedAt: number };
+      entry.lastAccessedAt = Date.now() - 31 * 60 * 1000;
+      await pm.evictIdleClients();
+      assert.ok(pm.getClient('tenant-two-jobs'));
+    });
+
     it('should evict clients that have been idle for longer than IDLE_TIMEOUT', async () => {
       const config = createMockConfig('tenant-idle');
       await pm.createClient(config);

@@ -12,6 +12,7 @@ import type { AppLogger } from '../utils/logger.ts';
 import { getTmpDirPath, isInsideTmpPath } from '../utils/path.ts';
 import type { YoutubeUploadJob, YoutubeUploadResult } from './jobs/types.ts';
 import { getJobContext } from './utils/job-context.ts';
+import { createPartProgress, type PartProgress } from './youtube/part-progress.ts';
 import { wrapWorkerProcessor } from './utils/worker-wrapper.ts';
 import { reapWorkDir } from './utils/workdir.ts';
 import { processGameUpload } from './youtube/game-upload-processor.ts';
@@ -30,6 +31,7 @@ interface YoutubeProcessorContext {
   startTime: number;
   kind: 'vod' | 'game';
   displayName: string;
+  partProgress: PartProgress;
   dmcaProcessed?: boolean | undefined;
   part?: number | undefined;
   chapterStart?: number | undefined;
@@ -91,6 +93,7 @@ const buildYoutubeContext = async (job: Job<YoutubeUploadJob>): Promise<YoutubeP
     startTime,
     kind,
     displayName,
+    partProgress: createPartProgress(job),
   };
 
   if (kind === 'game') {
@@ -164,6 +167,7 @@ const youtubeProcessor = wrapWorkerProcessor<YoutubeUploadJob, YoutubeProcessorC
         part: ctx.part,
         workDir: ctx.workDir,
         skipFinalize: ctx.skipFinalize,
+        partProgress: ctx.partProgress,
       });
 
       // A DMCA single-part re-upload replaces only that part; any full-VOD upload
@@ -205,6 +209,7 @@ const youtubeProcessor = wrapWorkerProcessor<YoutubeUploadJob, YoutubeProcessorC
         config: ctx.config,
         log: ctx.log,
         displayName: ctx.displayName,
+        partProgress: ctx.partProgress,
       });
 
       resetFailures(ctx.tenantId);
