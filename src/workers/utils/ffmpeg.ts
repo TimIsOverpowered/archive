@@ -25,6 +25,9 @@ interface HlsToMp4Options {
   signal?: AbortSignal | undefined;
 }
 
+/** Progress is reported in steps of this many percent (keeps Discord edits rare). */
+const DEFAULT_PROGRESS_STEP = 25;
+
 /** Number of trailing ffmpeg stderr characters kept for error messages. */
 const STDERR_TAIL_CHARS = 2000;
 
@@ -66,7 +69,8 @@ function runFfmpeg(
   knownDuration: number | null,
   onProgress?: (percent: number) => void,
   onStart?: (cmd: string) => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  progressStep = DEFAULT_PROGRESS_STEP
 ): Promise<void> {
   const cmdStr = `ffmpeg ${args.join(' ')}`;
 
@@ -80,7 +84,7 @@ function runFfmpeg(
       proc.kill('SIGKILL');
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart)
+    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart, progressStep)
       .then(resolve)
       .catch(reject)
       .finally(() => signal?.removeEventListener('abort', onAbort));
@@ -101,7 +105,8 @@ function trackProgress(
   cmd: string,
   knownDuration: number | null,
   onProgress?: (percent: number) => void,
-  onStart?: (cmd: string) => void
+  onStart?: (cmd: string) => void,
+  progressStep = DEFAULT_PROGRESS_STEP
 ): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     // Keep the end of stderr so failures say *why* (e.g. "No space left on device"),
@@ -150,7 +155,7 @@ function trackProgress(
         if (timeMatch?.[1] != null) {
           const elapsed = parseTimecode(timeMatch[1]);
           const percent = Math.min(Math.round((elapsed / totalDuration) * 100), 100);
-          const bucket = Math.floor(percent / 25) * 25;
+          const bucket = Math.floor(percent / progressStep) * progressStep;
           if (bucket > lastBucket) {
             lastBucket = bucket;
             onProgress(bucket);
@@ -170,6 +175,8 @@ export interface CutVideoSegmentOptions {
   faststart?: boolean;
   onProgress?: ((percent: number) => void) | undefined;
   onStart?: ((cmd: string) => void) | undefined;
+  /** Report progress every N percent. Cuts of 12 h parts from slow storage take tens of minutes. */
+  progressStep?: number;
 }
 
 /**
@@ -178,7 +185,7 @@ export interface CutVideoSegmentOptions {
  * never leaves tens of GB behind on TMP_PATH.
  */
 export async function cutVideoSegment(options: CutVideoSegmentOptions): Promise<string> {
-  const { source, start, duration, outputFile, faststart = false, onProgress, onStart } = options;
+  const { source, start, duration, outputFile, faststart = false, onProgress, onStart, progressStep } = options;
   await fsPromises.mkdir(path.dirname(outputFile), { recursive: true });
 
   const args = [
@@ -208,7 +215,7 @@ export async function cutVideoSegment(options: CutVideoSegmentOptions): Promise<
   ];
 
   try {
-    await runFfmpeg(args, duration, onProgress, onStart);
+    await runFfmpeg(args, duration, onProgress, onStart, undefined, progressStep);
   } catch (error) {
     await fsPromises.rm(outputFile, { force: true }).catch(() => {});
     throw error;

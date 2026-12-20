@@ -94,6 +94,20 @@ export interface UploadProgressCallbackData {
 export type YoutubeUploadProgress = (data: UploadProgressCallbackData) => void | Promise<void>;
 
 /**
+ * True when YouTube refused the upload because the channel reached its upload limit
+ * (reason "uploadLimitExceeded": "The user has exceeded the number of videos they may
+ * upload."). This doesn't clear for hours, so retrying right away is pointless.
+ */
+export function isYoutubeUploadLimitError(error: unknown): boolean {
+  if (error == null || typeof error !== 'object') return false;
+  const response = (error as { response?: { data?: { error?: { errors?: Array<{ reason?: unknown }> } } } }).response;
+  const reasons = response?.data?.error?.errors?.map((e) => e.reason) ?? [];
+  if (reasons.includes('uploadLimitExceeded')) return true;
+  const message = (error as { message?: unknown }).message;
+  return typeof message === 'string' && /exceeded the number of videos they may upload/i.test(message);
+}
+
+/**
  * Upload a video file to YouTube with progress callbacks.
  * Returns the video ID and thumbnail URL on success.
  */

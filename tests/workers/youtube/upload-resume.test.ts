@@ -31,6 +31,7 @@ mock.module('../../../src/workers/utils/scratch-space.js', {
       cuts.push(opts.start);
       return opts.outputFile;
     },
+    createCutProgressTracker: () => () => ({ text: '', elapsedMs: 0 }),
   },
 });
 

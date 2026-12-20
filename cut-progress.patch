@@ -1,0 +1,545 @@
+diff --git a/src/services/youtube/upload.ts b/src/services/youtube/upload.ts
+index dce705a..13ae1f3 100644
+--- a/src/services/youtube/upload.ts
++++ b/src/services/youtube/upload.ts
+@@ -93,6 +93,20 @@ export interface UploadProgressCallbackData {
+ /** Callback type for receiving YouTube upload progress updates. */
+ export type YoutubeUploadProgress = (data: UploadProgressCallbackData) => void | Promise<void>;
+ 
++/**
++ * True when YouTube refused the upload because the channel reached its upload limit
++ * (reason "uploadLimitExceeded": "The user has exceeded the number of videos they may
++ * upload."). This doesn't clear for hours, so retrying right away is pointless.
++ */
++export function isYoutubeUploadLimitError(error: unknown): boolean {
++  if (error == null || typeof error !== 'object') return false;
++  const response = (error as { response?: { data?: { error?: { errors?: Array<{ reason?: unknown }> } } } }).response;
++  const reasons = response?.data?.error?.errors?.map((e) => e.reason) ?? [];
++  if (reasons.includes('uploadLimitExceeded')) return true;
++  const message = (error as { message?: unknown }).message;
++  return typeof message === 'string' && /exceeded the number of videos they may upload/i.test(message);
++}
++
+ /**
+  * Upload a video file to YouTube with progress callbacks.
+  * Returns the video ID and thumbnail URL on success.
+diff --git a/src/workers/utils/ffmpeg.ts b/src/workers/utils/ffmpeg.ts
+index d8fbe09..5754484 100644
+--- a/src/workers/utils/ffmpeg.ts
++++ b/src/workers/utils/ffmpeg.ts
+@@ -25,6 +25,9 @@ interface HlsToMp4Options {
+   signal?: AbortSignal | undefined;
+ }
+ 
++/** Progress is reported in steps of this many percent (keeps Discord edits rare). */
++const DEFAULT_PROGRESS_STEP = 25;
++
+ /** Number of trailing ffmpeg stderr characters kept for error messages. */
+ const STDERR_TAIL_CHARS = 2000;
+ 
+@@ -66,7 +69,8 @@ function runFfmpeg(
+   knownDuration: number | null,
+   onProgress?: (percent: number) => void,
+   onStart?: (cmd: string) => void,
+-  signal?: AbortSignal
++  signal?: AbortSignal,
++  progressStep = DEFAULT_PROGRESS_STEP
+ ): Promise<void> {
+   const cmdStr = `ffmpeg ${args.join(' ')}`;
+ 
+@@ -80,7 +84,7 @@ function runFfmpeg(
+       proc.kill('SIGKILL');
+     };
+     signal?.addEventListener('abort', onAbort, { once: true });
+-    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart)
++    trackProgress(proc, cmdStr, knownDuration, onProgress, onStart, progressStep)
+       .then(resolve)
+       .catch(reject)
+       .finally(() => signal?.removeEventListener('abort', onAbort));
+@@ -101,7 +105,8 @@ function trackProgress(
+   cmd: string,
+   knownDuration: number | null,
+   onProgress?: (percent: number) => void,
+-  onStart?: (cmd: string) => void
++  onStart?: (cmd: string) => void,
++  progressStep = DEFAULT_PROGRESS_STEP
+ ): Promise<void> {
+   return new Promise<void>((resolve, reject) => {
+     // Keep the end of stderr so failures say *why* (e.g. "No space left on device"),
+@@ -150,7 +155,7 @@ function trackProgress(
+         if (timeMatch?.[1] != null) {
+           const elapsed = parseTimecode(timeMatch[1]);
+           const percent = Math.min(Math.round((elapsed / totalDuration) * 100), 100);
+-          const bucket = Math.floor(percent / 25) * 25;
++          const bucket = Math.floor(percent / progressStep) * progressStep;
+           if (bucket > lastBucket) {
+             lastBucket = bucket;
+             onProgress(bucket);
+@@ -170,6 +175,8 @@ export interface CutVideoSegmentOptions {
+   faststart?: boolean;
+   onProgress?: ((percent: number) => void) | undefined;
+   onStart?: ((cmd: string) => void) | undefined;
++  /** Report progress every N percent. Cuts of 12 h parts from slow storage take tens of minutes. */
++  progressStep?: number;
+ }
+ 
+ /**
+@@ -178,7 +185,7 @@ export interface CutVideoSegmentOptions {
+  * never leaves tens of GB behind on TMP_PATH.
+  */
+ export async function cutVideoSegment(options: CutVideoSegmentOptions): Promise<string> {
+-  const { source, start, duration, outputFile, faststart = false, onProgress, onStart } = options;
++  const { source, start, duration, outputFile, faststart = false, onProgress, onStart, progressStep } = options;
+   await fsPromises.mkdir(path.dirname(outputFile), { recursive: true });
+ 
+   const args = [
+@@ -208,7 +215,7 @@ export async function cutVideoSegment(options: CutVideoSegmentOptions): Promise<
+   ];
+ 
+   try {
+-    await runFfmpeg(args, duration, onProgress, onStart);
++    await runFfmpeg(args, duration, onProgress, onStart, undefined, progressStep);
+   } catch (error) {
+     await fsPromises.rm(outputFile, { force: true }).catch(() => {});
+     throw error;
+diff --git a/src/workers/utils/scratch-space.ts b/src/workers/utils/scratch-space.ts
+index 9d3e6e6..0802e14 100644
+--- a/src/workers/utils/scratch-space.ts
++++ b/src/workers/utils/scratch-space.ts
+@@ -81,7 +81,9 @@ export interface CutWithScratchSpaceOptions extends CutVideoSegmentOptions {
+  * instead of throwing, so a multi-part upload never restarts halfway.
+  */
+ export async function cutWithScratchSpace(options: CutWithScratchSpaceOptions): Promise<string> {
+-  const { sourceDuration, label, log, canDelayJob, ...cut } = options;
++  const { sourceDuration, label, log, canDelayJob, ...rest } = options;
++  // Fine-grained progress by default: a 12 h part from network storage takes a while.
++  const cut = { progressStep: 5, ...rest };
+   const space = { sourcePath: cut.source, sourceDuration, cutDuration: cut.duration, label, log };
+ 
+   for (;;) {
+@@ -95,3 +97,28 @@ export async function cutWithScratchSpace(options: CutWithScratchSpaceOptions):
+     }
+   }
+ }
++
++/**
++ * Progress tracker for a long cut: "45% · 12m 30s elapsed · ~15m left".
++ * Used for the worker log and Discord so a slow cut is visibly alive.
++ */
++export function createCutProgressTracker(): (percent: number) => { text: string; elapsedMs: number } {
++  const startedAt = Date.now();
++  return (percent) => {
++    const elapsedMs = Date.now() - startedAt;
++    const remainingMs = percent > 0 ? (elapsedMs * (100 - percent)) / percent : null;
++    const parts = [`${percent}%`, `${formatDuration(elapsedMs)} elapsed`];
++    if (remainingMs != null && percent < 100) parts.push(`~${formatDuration(remainingMs)} left`);
++    return { text: parts.join(' · '), elapsedMs };
++  };
++}
++
++function formatDuration(ms: number): string {
++  const totalSeconds = Math.round(ms / 1000);
++  const h = Math.floor(totalSeconds / 3600);
++  const m = Math.floor((totalSeconds % 3600) / 60);
++  const sec = totalSeconds % 60;
++  if (h > 0) return `${h}h ${m}m`;
++  if (m > 0) return `${m}m ${sec}s`;
++  return `${sec}s`;
++}
+diff --git a/src/workers/youtube.worker.ts b/src/workers/youtube.worker.ts
+index c85ddac..8510a81 100644
+--- a/src/workers/youtube.worker.ts
++++ b/src/workers/youtube.worker.ts
+@@ -1,19 +1,20 @@
+-import type { Job } from 'bullmq';
++import { type Job, UnrecoverableError } from 'bullmq';
+ import type { Kysely } from 'kysely';
+ import { getDisplayName, type TenantConfig } from '../config/types.ts';
+ import type { StreamerDB } from '../db/streamer-types.ts';
+ import { publishVodUpdate } from '../services/cache-invalidator.ts';
+-import { markUploadFailed, saveUploadResult } from '../services/youtube/upload.ts';
++import { isYoutubeUploadLimitError, markUploadFailed, saveUploadResult } from '../services/youtube/upload.ts';
+ import type { Platform, SourceType, UploadType } from '../types/platforms.ts';
+ import { createAutoLogger } from '../utils/auto-tenant-logger.ts';
+ import { resetFailures } from '../utils/discord-alerts.ts';
+ import { ConfigNotConfiguredError } from '../utils/domain-errors.ts';
++import { extractErrorDetails } from '../utils/error.ts';
+ import type { AppLogger } from '../utils/logger.ts';
+ import { getTmpDirPath, isInsideTmpPath } from '../utils/path.ts';
+ import type { YoutubeUploadJob, YoutubeUploadResult } from './jobs/types.ts';
+ import { getJobContext } from './utils/job-context.ts';
+ import { createPartProgress, type PartProgress } from './youtube/part-progress.ts';
+-import { wrapWorkerProcessor } from './utils/worker-wrapper.ts';
++import { type WorkerOutcome, wrapWorkerProcessor } from './utils/worker-wrapper.ts';
+ import { reapWorkDir } from './utils/workdir.ts';
+ import { processGameUpload } from './youtube/game-upload-processor.ts';
+ import { getEffectiveSplitDuration } from './youtube/validation.ts';
+@@ -153,85 +154,105 @@ const errorAlert = async (ctx: YoutubeProcessorContext, _job: Job, _errorMsg: st
+ const youtubeProcessor = wrapWorkerProcessor<YoutubeUploadJob, YoutubeProcessorContext, YoutubeUploadResult>(
+   buildYoutubeContext,
+   async (ctx) => {
+-    if (ctx.kind === 'vod') {
+-      const vodResult = await processVodUpload({
+-        tenantId: ctx.tenantId,
+-        dbId: ctx.dbId,
+-        vodId: ctx.vodId,
+-        filePath: ctx.filePath,
+-        db: ctx.db,
+-        config: ctx.config,
+-        dmcaProcessed: ctx.dmcaProcessed ?? false,
+-        log: ctx.log,
+-        type: ctx.type as SourceType,
+-        part: ctx.part,
+-        workDir: ctx.workDir,
+-        skipFinalize: ctx.skipFinalize,
+-        partProgress: ctx.partProgress,
+-      });
+-
+-      // A DMCA single-part re-upload replaces only that part; any full-VOD upload
+-      // (including a DMCA re-upload without a part) is the complete part set, so
+-      // stale rows for parts that no longer exist can be removed.
+-      const isPartialReupload = ctx.dmcaProcessed === true && ctx.part != null;
+-      await saveUploadResult(ctx.db, ctx.dbId, ctx.type, vodResult.uploadedVideos, {
+-        removeStaleParts: !isPartialReupload,
+-      });
+-      await publishVodUpdate(ctx.tenantId, ctx.dbId);
+-
+-      const splitDuration = getEffectiveSplitDuration(ctx.config.youtube?.splitDuration);
+-      linkVodPartsAfterDelay(ctx.tenantId, ctx.dbId, vodResult.uploadedVideos, splitDuration, ctx.db, ctx.log);
+-
+-      const duration = Date.now() - ctx.startTime;
+-      ctx.log.info(
+-        { vodId: ctx.vodId, duration, uploadedVideosCount: vodResult.uploadedVideos?.length },
+-        'Job completed successfully'
+-      );
+-
+-      return { success: true, videos: vodResult.uploadedVideos, filePath: ctx.filePath };
+-    } else {
+-      const result = await processGameUpload({
+-        tenantId: ctx.tenantId,
+-        dbId: ctx.dbId,
+-        vodId: ctx.vodId,
+-        filePath: ctx.filePath,
+-        chapterStart: ctx.chapterStart as number,
+-        chapterDuration: ctx.chapterDuration as number,
+-        chapterEnd: ctx.chapterEnd as number,
+-        chapterName: ctx.chapterName as string,
+-        chapterGameId: ctx.chapterGameId,
+-        chapterImage: ctx.chapterImage,
+-        skipTrim: ctx.skipTrim,
+-        platform: ctx.platform as Platform,
+-        gameTitle: ctx.gameTitle,
+-        sourceType: ctx.sourceType,
+-        db: ctx.db,
+-        config: ctx.config,
+-        log: ctx.log,
+-        displayName: ctx.displayName,
+-        partProgress: ctx.partProgress,
+-      });
+-
+-      resetFailures(ctx.tenantId);
+-      const duration = Date.now() - ctx.startTime;
+-      ctx.log.info({ component: 'youtube-upload', vodId: ctx.vodId, duration }, 'Game upload completed successfully');
+-      return result;
++    try {
++      return await runYoutubeJob(ctx);
++    } catch (error) {
++      // The channel hit YouTube's upload limit: retrying minutes later just burns
++      // another full upload and fails the same way. Fail once; retry from the admin
++      // jobs API once the limit has reset (parts already uploaded are skipped).
++      if (isYoutubeUploadLimitError(error)) {
++        throw new UnrecoverableError(
++          `YouTube upload limit reached for ${ctx.displayName}: ${extractErrorDetails(error).message} ` +
++            'Not retrying automatically. Retry the job from the admin jobs API once the limit resets.'
++        );
++      }
++      throw error;
+     }
+   },
+   {
+     errorMeta,
+     errorAlert,
+-    finally: async (ctx, _job, outcome) => {
+-      if (outcome.failed && !outcome.willRetry && !outcome.diskFull) {
+-        // Uploads reading straight from storage have no workDir; their trims/splits were
+-        // written to the VOD's tmp dir as scratch, so clear that instead.
+-        const scratch =
+-          ctx.workDir ??
+-          (isInsideTmpPath(ctx.filePath) ? undefined : getTmpDirPath({ tenantId: ctx.tenantId, vodId: ctx.vodId }));
+-        await reapWorkDir(scratch, ctx.log);
+-      }
+-    },
++    finally: youtubeFinally,
+   }
+ );
+ 
++// Return type is inferred on purpose: the VOD branch also returns filePath for downstream consumers.
++async function runYoutubeJob(ctx: YoutubeProcessorContext) {
++  if (ctx.kind === 'vod') {
++    const vodResult = await processVodUpload({
++      tenantId: ctx.tenantId,
++      dbId: ctx.dbId,
++      vodId: ctx.vodId,
++      filePath: ctx.filePath,
++      db: ctx.db,
++      config: ctx.config,
++      dmcaProcessed: ctx.dmcaProcessed ?? false,
++      log: ctx.log,
++      type: ctx.type as SourceType,
++      part: ctx.part,
++      workDir: ctx.workDir,
++      skipFinalize: ctx.skipFinalize,
++      partProgress: ctx.partProgress,
++    });
++
++    // A DMCA single-part re-upload replaces only that part; any full-VOD upload
++    // (including a DMCA re-upload without a part) is the complete part set, so
++    // stale rows for parts that no longer exist can be removed.
++    const isPartialReupload = ctx.dmcaProcessed === true && ctx.part != null;
++    await saveUploadResult(ctx.db, ctx.dbId, ctx.type, vodResult.uploadedVideos, {
++      removeStaleParts: !isPartialReupload,
++    });
++    await publishVodUpdate(ctx.tenantId, ctx.dbId);
++
++    const splitDuration = getEffectiveSplitDuration(ctx.config.youtube?.splitDuration);
++    linkVodPartsAfterDelay(ctx.tenantId, ctx.dbId, vodResult.uploadedVideos, splitDuration, ctx.db, ctx.log);
++
++    const duration = Date.now() - ctx.startTime;
++    ctx.log.info(
++      { vodId: ctx.vodId, duration, uploadedVideosCount: vodResult.uploadedVideos?.length },
++      'Job completed successfully'
++    );
++
++    return { success: true as const, videos: vodResult.uploadedVideos, filePath: ctx.filePath };
++  } else {
++    const result = await processGameUpload({
++      tenantId: ctx.tenantId,
++      dbId: ctx.dbId,
++      vodId: ctx.vodId,
++      filePath: ctx.filePath,
++      chapterStart: ctx.chapterStart as number,
++      chapterDuration: ctx.chapterDuration as number,
++      chapterEnd: ctx.chapterEnd as number,
++      chapterName: ctx.chapterName as string,
++      chapterGameId: ctx.chapterGameId,
++      chapterImage: ctx.chapterImage,
++      skipTrim: ctx.skipTrim,
++      platform: ctx.platform as Platform,
++      gameTitle: ctx.gameTitle,
++      sourceType: ctx.sourceType,
++      db: ctx.db,
++      config: ctx.config,
++      log: ctx.log,
++      displayName: ctx.displayName,
++      partProgress: ctx.partProgress,
++    });
++
++    resetFailures(ctx.tenantId);
++    const duration = Date.now() - ctx.startTime;
++    ctx.log.info({ component: 'youtube-upload', vodId: ctx.vodId, duration }, 'Game upload completed successfully');
++    return result;
++  }
++}
++
++async function youtubeFinally(ctx: YoutubeProcessorContext, _job: Job, outcome: WorkerOutcome): Promise<void> {
++  if (outcome.failed && !outcome.willRetry && !outcome.diskFull) {
++    // Uploads reading straight from storage have no workDir; their trims/splits were
++    // written to the VOD's tmp dir as scratch, so clear that instead.
++    const scratch =
++      ctx.workDir ??
++      (isInsideTmpPath(ctx.filePath) ? undefined : getTmpDirPath({ tenantId: ctx.tenantId, vodId: ctx.vodId }));
++    await reapWorkDir(scratch, ctx.log);
++  }
++}
++
+ export default youtubeProcessor;
+diff --git a/src/workers/youtube/game-upload-processor.ts b/src/workers/youtube/game-upload-processor.ts
+index 8d8ace7..0556cf5 100644
+--- a/src/workers/youtube/game-upload-processor.ts
++++ b/src/workers/youtube/game-upload-processor.ts
+@@ -15,7 +15,7 @@ import type { AppLogger } from '../../utils/logger.ts';
+ import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
+ import { safeUpdateAlert } from '../utils/alert-factories.ts';
+ import { getMetadata, trimVideo } from '../utils/ffmpeg.ts';
+-import { assertScratchSpace, cutWithScratchSpace } from '../utils/scratch-space.ts';
++import { assertScratchSpace, createCutProgressTracker, cutWithScratchSpace } from '../utils/scratch-space.ts';
+ import { buildYoutubeMetadata, computeGameSegmentPart } from './metadata-builder.ts';
+ import { noPartProgress, type PartProgress } from './part-progress.ts';
+ import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
+@@ -701,6 +701,8 @@ async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSo
+       vodId
+     );
+ 
++    let cutCmd: string | undefined;
++    const cutProgress = createCutProgressTracker();
+     // Already on YouTube from an earlier attempt: no need to cut it again.
+     const alreadyUploaded = ctx.partProgress?.get(currentPartNum) != null;
+     const splitPath = alreadyUploaded
+@@ -714,6 +716,37 @@ async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSo
+           faststart: true,
+           label: partLabel,
+           log,
++          onStart: (cmd) => {
++            cutCmd = cmd;
++          },
++          // Every 5%: worker log + Discord show the cut is alive, with elapsed time and ETA.
++          onProgress: (percent) => {
++            const { text } = cutProgress(percent);
++            log.info({ vodId, part: currentPartNum, totalParts, percent }, `Cutting ${partLabel}: ${text}`);
++            safeUpdateAlert(
++              splitAlertMessageId,
++              {
++                title: `✂️ Splitting Game Clip`,
++                description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
++                status: 'warning',
++                fields: [
++                  {
++                    name: 'Progress',
++                    value: createProgressBar(Math.round(((i + percent / 100) / totalParts) * 100)),
++                    inline: false,
++                  },
++                  { name: `Cutting part ${currentPartNum}`, value: text, inline: false },
++                  ...(cutCmd != null
++                    ? [{ name: 'FFmpeg', value: `\`${cutCmd.substring(0, 500)}\``, inline: false }]
++                    : []),
++                ],
++                timestamp: new Date().toISOString(),
++                updatedTimestamp: new Date().toISOString(),
++              },
++              log,
++              vodId
++            );
++          },
+           // Only while nothing is on YouTube yet may a lack of space restart the job.
+           canDelayJob: uploadedGameVideos.length === 0 && ctx.partProgress?.get(1) == null,
+         });
+diff --git a/src/workers/youtube/vod-upload-processor.ts b/src/workers/youtube/vod-upload-processor.ts
+index e72eec8..ce95cee 100644
+--- a/src/workers/youtube/vod-upload-processor.ts
++++ b/src/workers/youtube/vod-upload-processor.ts
+@@ -15,7 +15,7 @@ import type { AppLogger } from '../../utils/logger.ts';
+ import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
+ import { safeUpdateAlert } from '../utils/alert-factories.ts';
+ import { getMetadata } from '../utils/ffmpeg.ts';
+-import { cutWithScratchSpace } from '../utils/scratch-space.ts';
++import { createCutProgressTracker, cutWithScratchSpace } from '../utils/scratch-space.ts';
+ import { buildYoutubeMetadata } from './metadata-builder.ts';
+ import { getEffectiveSplitDuration } from './validation.ts';
+ import { noPartProgress, type PartProgress, type UploadedPart } from './part-progress.ts';
+@@ -150,6 +150,8 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
+     const currentPartNum = i + 1;
+     const partDuration = i === totalParts - 1 ? duration - i * splitDuration : splitDuration;
+ 
++    let cutCmd: string | undefined;
++    const cutProgress = createCutProgressTracker();
+     // Already on YouTube from an earlier attempt of this job: don't cut or upload it again.
+     const previous = (ctx.partProgress ?? noPartProgress).get(currentPartNum);
+     if (previous != null) {
+@@ -190,6 +192,40 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
+       faststart: true,
+       label: `VOD part ${currentPartNum}/${totalParts}`,
+       log,
++      onStart: (cmd) => {
++        cutCmd = cmd;
++      },
++      // Every 5%: worker log + Discord show the cut is alive, with elapsed time and ETA.
++      onProgress: (percent) => {
++        const { text } = cutProgress(percent);
++        log.info(
++          { vodId, part: currentPartNum, totalParts, percent },
++          `Cutting VOD part ${currentPartNum}/${totalParts}: ${text}`
++        );
++        safeUpdateAlert(
++          splitAlertMessageId,
++          {
++            title: '📺 Splitting VOD',
++            description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
++            status: 'warning',
++            fields: [
++              { name: 'VOD ID', value: vodId, inline: true },
++              { name: 'Part Progress', value: `${currentPartNum}/${totalParts}`, inline: true },
++              { name: `Cutting part ${currentPartNum}`, value: text, inline: false },
++              {
++                name: 'Overall Progress',
++                value: createProgressBar(Math.round(((i + percent / 100) / totalParts) * 100)),
++                inline: false,
++              },
++              ...(cutCmd != null ? [{ name: 'FFmpeg', value: `\`${cutCmd.substring(0, 500)}\``, inline: false }] : []),
++            ],
++            timestamp: new Date().toISOString(),
++            updatedTimestamp: new Date().toISOString(),
++          },
++          log,
++          vodId
++        );
++      },
+       // Only while nothing is on YouTube yet may a lack of space restart the job.
+       canDelayJob: uploadedVideos.length === 0,
+     });
+diff --git a/tests/services/youtube/upload-limit.test.ts b/tests/services/youtube/upload-limit.test.ts
+new file mode 100644
+index 0000000..f4e0753
+--- /dev/null
++++ b/tests/services/youtube/upload-limit.test.ts
+@@ -0,0 +1,31 @@
++import { strict as assert } from 'node:assert';
++import { describe, it } from 'node:test';
++import { isYoutubeUploadLimitError } from '../../../src/services/youtube/upload.ts';
++
++describe('isYoutubeUploadLimitError', () => {
++  it('matches the uploadLimitExceeded reason on a Gaxios error', () => {
++    const err = Object.assign(new Error('The user has exceeded the number of videos they may upload.'), {
++      response: {
++        status: 400,
++        data: { error: { code: 400, errors: [{ reason: 'uploadLimitExceeded', domain: 'youtube.video' }] } },
++      },
++    });
++    assert.equal(isYoutubeUploadLimitError(err), true);
++  });
++
++  it('matches the message when no response body is attached', () => {
++    assert.equal(
++      isYoutubeUploadLimitError(new Error('The user has exceeded the number of videos they may upload.')),
++      true
++    );
++  });
++
++  it('does not match other YouTube or network errors', () => {
++    const quota = Object.assign(new Error('quota'), {
++      response: { data: { error: { errors: [{ reason: 'quotaExceeded' }] } } },
++    });
++    assert.equal(isYoutubeUploadLimitError(quota), false);
++    assert.equal(isYoutubeUploadLimitError(new Error('socket hang up')), false);
++    assert.equal(isYoutubeUploadLimitError(null), false);
++  });
++});
+diff --git a/tests/workers/utils/scratch-space.test.ts b/tests/workers/utils/scratch-space.test.ts
+index 7766309..309da76 100644
+--- a/tests/workers/utils/scratch-space.test.ts
++++ b/tests/workers/utils/scratch-space.test.ts
+@@ -80,3 +80,13 @@ describe('cutVideoSegment', () => {
+     await assert.rejects(() => open(out), { code: 'ENOENT' });
+   });
+ });
++
++describe('createCutProgressTracker', () => {
++  it('shows percent, elapsed time and an estimate of time left', async () => {
++    const { createCutProgressTracker } = await import('../../../src/workers/utils/scratch-space.ts');
++    const track = createCutProgressTracker();
++    assert.match(track(0).text, /^0% · \d+s elapsed$/);
++    assert.match(track(50).text, /^50% · \d+s elapsed · ~\d+s left$/);
++    assert.doesNotMatch(track(100).text, /left/);
++  });
++});
+diff --git a/tests/workers/youtube/upload-resume.test.ts b/tests/workers/youtube/upload-resume.test.ts
+index 531ae5b..4d36f2b 100644
+--- a/tests/workers/youtube/upload-resume.test.ts
++++ b/tests/workers/youtube/upload-resume.test.ts
+@@ -31,6 +31,7 @@ mock.module('../../../src/workers/utils/scratch-space.js', {
+       cuts.push(opts.start);
+       return opts.outputFile;
+     },
++    createCutProgressTracker: () => () => ({ text: '', elapsedMs: 0 }),
+   },
+ });
+ 

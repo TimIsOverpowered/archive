@@ -81,7 +81,9 @@ export interface CutWithScratchSpaceOptions extends CutVideoSegmentOptions {
  * instead of throwing, so a multi-part upload never restarts halfway.
  */
 export async function cutWithScratchSpace(options: CutWithScratchSpaceOptions): Promise<string> {
-  const { sourceDuration, label, log, canDelayJob, ...cut } = options;
+  const { sourceDuration, label, log, canDelayJob, ...rest } = options;
+  // Fine-grained progress by default: a 12 h part from network storage takes a while.
+  const cut = { progressStep: 5, ...rest };
   const space = { sourcePath: cut.source, sourceDuration, cutDuration: cut.duration, label, log };
 
   for (;;) {
@@ -94,4 +96,29 @@ export async function cutWithScratchSpace(options: CutWithScratchSpaceOptions): 
       await sleep(Disk.WAIT_POLL_MS);
     }
   }
+}
+
+/**
+ * Progress tracker for a long cut: "45% · 12m 30s elapsed · ~15m left".
+ * Used for the worker log and Discord so a slow cut is visibly alive.
+ */
+export function createCutProgressTracker(): (percent: number) => { text: string; elapsedMs: number } {
+  const startedAt = Date.now();
+  return (percent) => {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = percent > 0 ? (elapsedMs * (100 - percent)) / percent : null;
+    const parts = [`${percent}%`, `${formatDuration(elapsedMs)} elapsed`];
+    if (remainingMs != null && percent < 100) parts.push(`~${formatDuration(remainingMs)} left`);
+    return { text: parts.join(' · '), elapsedMs };
+  };
+}
+
+function formatDuration(ms: number): string {
+  const totalSeconds = Math.round(ms / 1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const sec = totalSeconds % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${sec}s`;
+  return `${sec}s`;
 }

@@ -80,3 +80,13 @@ describe('cutVideoSegment', () => {
     await assert.rejects(() => open(out), { code: 'ENOENT' });
   });
 });
+
+describe('createCutProgressTracker', () => {
+  it('shows percent, elapsed time and an estimate of time left', async () => {
+    const { createCutProgressTracker } = await import('../../../src/workers/utils/scratch-space.ts');
+    const track = createCutProgressTracker();
+    assert.match(track(0).text, /^0% · \d+s elapsed$/);
+    assert.match(track(50).text, /^50% · \d+s elapsed · ~\d+s left$/);
+    assert.doesNotMatch(track(100).text, /left/);
+  });
+});

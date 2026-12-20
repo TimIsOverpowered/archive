@@ -15,7 +15,7 @@ import type { AppLogger } from '../../utils/logger.ts';
 import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
 import { getMetadata } from '../utils/ffmpeg.ts';
-import { cutWithScratchSpace } from '../utils/scratch-space.ts';
+import { createCutProgressTracker, cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata } from './metadata-builder.ts';
 import { getEffectiveSplitDuration } from './validation.ts';
 import { noPartProgress, type PartProgress, type UploadedPart } from './part-progress.ts';
@@ -150,6 +150,8 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
     const currentPartNum = i + 1;
     const partDuration = i === totalParts - 1 ? duration - i * splitDuration : splitDuration;
 
+    let cutCmd: string | undefined;
+    const cutProgress = createCutProgressTracker();
     // Already on YouTube from an earlier attempt of this job: don't cut or upload it again.
     const previous = (ctx.partProgress ?? noPartProgress).get(currentPartNum);
     if (previous != null) {
@@ -190,6 +192,40 @@ async function processSplitVodUpload(ctx: SplitVodUploadContext): Promise<VodUpl
       faststart: true,
       label: `VOD part ${currentPartNum}/${totalParts}`,
       log,
+      onStart: (cmd) => {
+        cutCmd = cmd;
+      },
+      // Every 5%: worker log + Discord show the cut is alive, with elapsed time and ETA.
+      onProgress: (percent) => {
+        const { text } = cutProgress(percent);
+        log.info(
+          { vodId, part: currentPartNum, totalParts, percent },
+          `Cutting VOD part ${currentPartNum}/${totalParts}: ${text}`
+        );
+        safeUpdateAlert(
+          splitAlertMessageId,
+          {
+            title: '📺 Splitting VOD',
+            description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
+            status: 'warning',
+            fields: [
+              { name: 'VOD ID', value: vodId, inline: true },
+              { name: 'Part Progress', value: `${currentPartNum}/${totalParts}`, inline: true },
+              { name: `Cutting part ${currentPartNum}`, value: text, inline: false },
+              {
+                name: 'Overall Progress',
+                value: createProgressBar(Math.round(((i + percent / 100) / totalParts) * 100)),
+                inline: false,
+              },
+              ...(cutCmd != null ? [{ name: 'FFmpeg', value: `\`${cutCmd.substring(0, 500)}\``, inline: false }] : []),
+            ],
+            timestamp: new Date().toISOString(),
+            updatedTimestamp: new Date().toISOString(),
+          },
+          log,
+          vodId
+        );
+      },
       // Only while nothing is on YouTube yet may a lack of space restart the job.
       canDelayJob: uploadedVideos.length === 0,
     });

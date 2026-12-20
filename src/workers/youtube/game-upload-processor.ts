@@ -15,7 +15,7 @@ import type { AppLogger } from '../../utils/logger.ts';
 import { deleteTmpFileIfExists, getScratchDir } from '../../utils/path.ts';
 import { safeUpdateAlert } from '../utils/alert-factories.ts';
 import { getMetadata, trimVideo } from '../utils/ffmpeg.ts';
-import { assertScratchSpace, cutWithScratchSpace } from '../utils/scratch-space.ts';
+import { assertScratchSpace, createCutProgressTracker, cutWithScratchSpace } from '../utils/scratch-space.ts';
 import { buildYoutubeMetadata, computeGameSegmentPart } from './metadata-builder.ts';
 import { noPartProgress, type PartProgress } from './part-progress.ts';
 import { createYoutubeUploadProgressHandler } from './youtube-upload-progress.ts';
@@ -701,6 +701,8 @@ async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSo
       vodId
     );
 
+    let cutCmd: string | undefined;
+    const cutProgress = createCutProgressTracker();
     // Already on YouTube from an earlier attempt: no need to cut it again.
     const alreadyUploaded = ctx.partProgress?.get(currentPartNum) != null;
     const splitPath = alreadyUploaded
@@ -714,6 +716,37 @@ async function processSplitGameUpload(ctx: GameUploadContext, split: GameSplitSo
           faststart: true,
           label: partLabel,
           log,
+          onStart: (cmd) => {
+            cutCmd = cmd;
+          },
+          // Every 5%: worker log + Discord show the cut is alive, with elapsed time and ETA.
+          onProgress: (percent) => {
+            const { text } = cutProgress(percent);
+            log.info({ vodId, part: currentPartNum, totalParts, percent }, `Cutting ${partLabel}: ${text}`);
+            safeUpdateAlert(
+              splitAlertMessageId,
+              {
+                title: `✂️ Splitting Game Clip`,
+                description: `${channelName} - Cutting part ${currentPartNum}/${totalParts}`,
+                status: 'warning',
+                fields: [
+                  {
+                    name: 'Progress',
+                    value: createProgressBar(Math.round(((i + percent / 100) / totalParts) * 100)),
+                    inline: false,
+                  },
+                  { name: `Cutting part ${currentPartNum}`, value: text, inline: false },
+                  ...(cutCmd != null
+                    ? [{ name: 'FFmpeg', value: `\`${cutCmd.substring(0, 500)}\``, inline: false }]
+                    : []),
+                ],
+                timestamp: new Date().toISOString(),
+                updatedTimestamp: new Date().toISOString(),
+              },
+              log,
+              vodId
+            );
+          },
           // Only while nothing is on YouTube yet may a lack of space restart the job.
           canDelayJob: uploadedGameVideos.length === 0 && ctx.partProgress?.get(1) == null,
         });
